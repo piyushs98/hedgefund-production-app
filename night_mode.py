@@ -82,6 +82,18 @@ def harvest_session_key(now: datetime | None = None, holidays: set[str] | None =
     return next_premarket(now, holidays).date().isoformat()
 
 
+def harvest_key_feeding(now: datetime | None = None, holidays: set[str] | None = None) -> str:
+    """Session date whose night harvest should already be on disk.
+
+    Before 09:15 ET this is the upcoming pre-market, the same key night
+    mode writes. After 09:15 ET on a trading day, next_premarket has
+    rolled to the next session, so today's harvest is today's date.
+    """
+    if harvest_still_ahead(now, holidays):
+        return harvest_session_key(now, holidays)
+    return as_eastern(now).date().isoformat()
+
+
 def harvest_still_ahead(
     now: datetime | None = None,
     holidays: set[str] | None = None,

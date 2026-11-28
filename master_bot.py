@@ -1557,6 +1557,127 @@ def run_portfolio_scan(
 # 🚀 MISSION CONTROL (24-HOUR TIME ENGINE)
 # ==========================================
 
+_LATE_PREP_START = datetime.strptime("08:30:00", "%H:%M:%S").time()
+_LATE_PREP_END = datetime.strptime("14:45:00", "%H:%M:%S").time()
+
+
+def _ct_clock(now_cdt):
+    tt = now_cdt.time()
+    if getattr(tt, "tzinfo", None) is not None:
+        return tt.replace(tzinfo=None)
+    return tt
+
+
+def prep_already_done(day_iso: str, briefing_date) -> bool:
+    """True when this process, or a restart's baseline, already briefed today."""
+    if briefing_date is not None and getattr(briefing_date, "isoformat", None):
+        if briefing_date.isoformat() == day_iso:
+            return True
+    try:
+        from midday_delta import load_baseline
+        base = load_baseline()
+    except Exception:
+        return False
+    return (
+        isinstance(base, dict)
+        and base.get("date") == day_iso
+        and base.get("prep_done") is True
+    )
+
+
+def record_prep(now_cdt, *, late: bool, day_iso: str, briefing: str | None = None) -> None:
+    """Persist prep_time and prep_late for the SESSION line and a later restart."""
+    import fill_accounting
+    from midday_delta import load_baseline, save_baseline
+
+    fill_accounting.note_prep(now_cdt, late=late)
+    stamp = fill_accounting.session_snapshot().get("prep_time")
+    base = load_baseline()
+    if not isinstance(base, dict) or base.get("date") != day_iso:
+        kept = base if isinstance(base, dict) else {}
+        base = {
+            "date": day_iso,
+            "tickers": kept.get("tickers") or {},
+            "morning_briefing": (briefing or kept.get("morning_briefing") or "")[:12000],
+            "established_at": kept.get("established_at"),
+        }
+    base["date"] = day_iso
+    base["prep_done"] = True
+    base["prep_late"] = bool(late)
+    base["prep_time"] = stamp
+    if briefing and not base.get("morning_briefing"):
+        base["morning_briefing"] = str(briefing)[:12000]
+    save_baseline(base)
+
+
+def restore_prep_memory(day_iso: str) -> None:
+    """Copy the stored prep clock into this process. Does not brief again."""
+    import fill_accounting
+    from midday_delta import load_baseline
+
+    base = load_baseline()
+    if not isinstance(base, dict) or base.get("date") != day_iso or base.get("prep_done") is not True:
+        return
+    stamp = str(base.get("prep_time") or "").strip()
+    if not stamp:
+        return
+    fill_accounting.note_prep(None, late=bool(base.get("prep_late")), stamp=stamp)
+
+
+def catch_up_late_prep(now, now_cdt, state: dict) -> None:
+    """Run today's prep once when this boot missed the 08:15 window.
+
+    Called from trading mode only, so the clock is already at or after
+    08:30 CT. The scheduled 09:15–09:29 ET branch still owns 08:15–08:29.
+    Nothing runs at or after 14:45 CT. Night harvest runs first when the
+    flag for today is missing. A completed prep, including one restored
+    from the baseline after a restart, does not brief again.
+    """
+    ct = _ct_clock(now_cdt)
+    if ct < _LATE_PREP_START or ct >= _LATE_PREP_END:
+        return
+    day_iso = now.date().isoformat()
+    if prep_already_done(day_iso, state.get("last_briefing_date")):
+        if not state.get("prep_skip_logged"):
+            restore_prep_memory(day_iso)
+            print("[System State] Prep already completed today; not running it again.")
+            state["prep_skip_logged"] = True
+        return
+    key = night_mode.harvest_key_feeding(now, NYSE_HOLIDAYS)
+    if night_mode.already_harvested(key):
+        print(f"[System State] Night harvest already done for {key}.")
+    else:
+        print(f"[System State] Night harvest missing for {key}. Running it before prep.")
+        run_night_harvest()
+        night_mode.mark_harvested(key)
+    if state.get("heartbeat_prep_date") != now_cdt.date():
+        try:
+            import reliability
+            reliability.ping_heartbeat("prep")
+        except Exception as ping_err:
+            print(f"[heartbeat] prep ping warn: {ping_err}")
+        state["heartbeat_prep_date"] = now_cdt.date()
+    stamp = now_cdt.strftime("%H:%M")
+    banner = f"LATE PREP at {stamp} CT (missed 08:15)"
+    print(f"[System State] {banner}")
+    try:
+        text = generate_morning_briefing(banner=banner)
+    except Exception as brief_err:
+        print(f"❌ Error generating late prep briefing: {brief_err}")
+        return
+    state["morning_macro_context"] = text or ""
+    state["last_briefing_date"] = now.date()
+    try:
+        record_prep(
+            now_cdt,
+            late=True,
+            day_iso=day_iso,
+            briefing=state["morning_macro_context"],
+        )
+    except Exception as rec_err:
+        print(f"[System State] late prep record failed: {rec_err}")
+
+
 def run_macro_loop():
     """
     24-hour mission-control loop:
@@ -1720,6 +1841,7 @@ def run_macro_loop():
         print(f"[boot] open-book check failed: {boot_book_err}")
     CRITICAL_ERROR_BACKOFF_S = 60
     heartbeat_prep_date = None
+    _prep_skip_logged = False
 
     if not BYPASS_MARKET_HOURS:
         try:
@@ -1866,6 +1988,15 @@ def run_macro_loop():
                         morning_macro_context = generate_morning_briefing()
                         last_briefing_date = now.date()
                         print("[System State] Pre-market briefing generated and cached.")
+                        try:
+                            record_prep(
+                                now_cdt,
+                                late=False,
+                                day_iso=now.date().isoformat(),
+                                briefing=morning_macro_context,
+                            )
+                        except Exception as rec_err:
+                            print(f"[System State] prep record failed: {rec_err}")
                     except Exception as brief_err:
                         print(f"❌ Error generating pre-market briefing: {brief_err}")
                 else:
@@ -1874,6 +2005,17 @@ def run_macro_loop():
                 continue
 
             elif is_trading_mode:
+                _prep_state = {
+                    "morning_macro_context": morning_macro_context,
+                    "last_briefing_date": last_briefing_date,
+                    "heartbeat_prep_date": heartbeat_prep_date,
+                    "prep_skip_logged": _prep_skip_logged,
+                }
+                catch_up_late_prep(now, now_cdt, _prep_state)
+                morning_macro_context = _prep_state["morning_macro_context"]
+                last_briefing_date = _prep_state["last_briefing_date"]
+                heartbeat_prep_date = _prep_state["heartbeat_prep_date"]
+                _prep_skip_logged = bool(_prep_state.get("prep_skip_logged"))
                 print(
                     f"\n[System State] 📈 ACTIVE TRADING MODE "
                     f"(EST {now.strftime('%H:%M:%S')} | CT {cdt_clock_str(now_cdt)})"

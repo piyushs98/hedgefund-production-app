@@ -48,6 +48,8 @@ _session: dict[str, Any] = {
     "chain_ok": False,
     "news_ok": False,
     "futures_ok": False,
+    "prep_time": None,
+    "prep_late": False,
 }
 
 
@@ -68,6 +70,8 @@ def reset_session_for_tests() -> None:
     _session["chain_ok"] = False
     _session["news_ok"] = False
     _session["futures_ok"] = False
+    _session["prep_time"] = None
+    _session["prep_late"] = False
     global _version_cache
     _version_cache = None
 
@@ -231,6 +235,24 @@ def _ensure_session_day() -> None:
     _session["chain_ok"] = False
     _session["news_ok"] = False
     _session["futures_ok"] = False
+    _session["prep_time"] = None
+    _session["prep_late"] = False
+
+
+def note_prep(
+    when: datetime | None = None,
+    *,
+    late: bool,
+    stamp: str | None = None,
+) -> None:
+    """Remember today's prep clock. A restart restores ``stamp`` from the baseline."""
+    _ensure_session_day()
+    if stamp:
+        text = str(stamp).strip()
+    else:
+        text = chicago_now(when).strftime("%H:%M")
+    _session["prep_time"] = text or None
+    _session["prep_late"] = bool(late)
 
 
 def note_scan() -> None:
@@ -630,7 +652,8 @@ def format_session_line(
     """
     One pipe-delimited SESSION line at 14:45. 22 fields, fixed order.
     Columns 1–18 unchanged (bp is column 18). Columns 19–22 are feed status:
-    chain, news, futures, earnings.
+    chain, news, futures, earnings. When today's prep was recorded, two
+    fields follow: prep_time HH:MM and prep_late=true or prep_late=false.
 
     snap defaults to the in-process counters. A caller that rebuilt the
     trade counts from the ledger may pass that dict. The default path
@@ -676,7 +699,34 @@ def format_session_line(
         "futures=ok" if snap.get("futures_ok") or _futures_saved_recently() else "futures=blocked",
         f"earnings={_earnings_feed_token()}",
     ]
+    prep_time = snap.get("prep_time")
+    prep_late = bool(snap.get("prep_late"))
+    if not prep_time:
+        stored = _stored_prep(day)
+        if stored:
+            prep_time = stored["prep_time"]
+            prep_late = stored["prep_late"]
+    if prep_time:
+        fields.append(f"prep_time {prep_time}")
+        fields.append("prep_late=true" if prep_late else "prep_late=false")
     return "|".join(fields)
+
+
+def _stored_prep(day: str) -> dict[str, Any] | None:
+    """Baseline written by prep. A new process has an empty in-memory snap."""
+    try:
+        from midday_delta import load_baseline
+        base = load_baseline()
+    except Exception:
+        return None
+    if not isinstance(base, dict) or str(base.get("date") or "") != day:
+        return None
+    if base.get("prep_done") is not True:
+        return None
+    stamp = str(base.get("prep_time") or "").strip()
+    if not stamp:
+        return None
+    return {"prep_time": stamp, "prep_late": bool(base.get("prep_late"))}
 
 
 TRADE_FIELD_COUNT = 26

@@ -296,7 +296,7 @@ def _morning_briefing_prompts(overnight_context: str):
     return system_instruction, user_prompt
 
 
-def generate_morning_briefing(api_key=None):
+def generate_morning_briefing(api_key=None, *, banner: str | None = None):
     """
     Chief of Staff (CoS) Agent - Executive Tier:
     Queries SQLite for overnight data, synthesizes an executive summary briefing
@@ -399,7 +399,10 @@ def generate_morning_briefing(api_key=None):
     except Exception as regime_err:
         print(f"[Chief of Staff] regime brief line skipped: {type(regime_err).__name__}")
 
-    # 2. Broadcast to Discord (never raises; returns False on webhook failure)
+    # 2. Broadcast to Discord (never raises; returns False on webhook failure).
+    # A late boot passes the mark; the scheduled 08:15 call leaves it off.
+    if banner:
+        briefing_text = f"{str(banner).strip()}\n\n{(briefing_text or '').lstrip()}"
     print("[Chief of Staff] 📋 CoS Agent (AI): Broadcasting morning briefing to Discord...")
     broadcaster.send_discord_alert(briefing_text)
 

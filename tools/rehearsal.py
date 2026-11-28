@@ -1458,6 +1458,19 @@ def _chaos_for(name: str) -> Chaos | None:
         chaos.keep_running_at_night = True
         chaos.stop_at = time(15, 15)
         return chaos
+    if name == "k":
+        chaos = Chaos("k")
+        chaos.start = datetime(2026, 11, 16, 9, 43, tzinfo=CHICAGO)
+        return chaos
+    if name == "k_ontime":
+        chaos = Chaos("k_ontime")
+        chaos.stop_at = time(11, 0)
+        return chaos
+    if name == "k_restart":
+        chaos = Chaos("k_restart")
+        chaos.start = datetime(2026, 11, 16, 11, 0, tzinfo=CHICAGO)
+        chaos.stop_at = time(11, 0)
+        return chaos
     raise SystemExit(f"unknown scenario {name}")
 
 
@@ -1754,6 +1767,89 @@ def _grade_j(news: Path, log_text: str) -> tuple[bool, str]:
     return not reasons, evidence if not reasons else evidence + " | " + "; ".join(reasons)
 
 
+def _grade_k(news: Path, log_text: str) -> tuple[bool, str]:
+    banner = "LATE PREP at 09:43 CT (missed 08:15)"
+    final = _final_text(news)
+    clean = _clean_clause(final)
+    discord = Path(DISCORD_PATH).read_text(encoding="utf-8") if DISCORD_PATH else ""
+    brief_at = log_text.find(banner)
+    scan_at = log_text.find("30-MIN SCAN")
+    harvest_at = log_text.find("Night harvest missing")
+    reasons = []
+    if log_text.count(banner) != 1:
+        reasons.append(f"LATE PREP count in the log is {log_text.count(banner)}")
+    if discord.count(banner) != 1:
+        reasons.append(f"LATE PREP posts {discord.count(banner)}")
+    if brief_at < 0 or scan_at < 0 or brief_at > scan_at:
+        reasons.append("the brief was not posted before the first scan")
+    if harvest_at < 0 or (brief_at >= 0 and harvest_at > brief_at):
+        reasons.append("the missing night harvest did not run before the brief")
+    if "No morning brief on file" in log_text:
+        reasons.append("a scan ran with no morning brief")
+    if "prep_time 09:43" not in final or "prep_late=true" not in final:
+        reasons.append("SESSION_FINAL is missing prep_time 09:43 prep_late=true")
+    if not clean.startswith("CLEAN no"):
+        reasons.append(f"CLEAN field is {clean or '(missing)'}")
+    elif "first scan" not in clean and "scans " not in clean:
+        reasons.append(f"CLEAN did not count the missed scans: {clean}")
+    if "Traceback" in log_text:
+        reasons.append("the loop traceback'd")
+    evidence = clean or "CLEAN missing"
+    return not reasons, evidence if not reasons else evidence + " | " + "; ".join(reasons)
+
+
+def _grade_k_ontime(state: Path, log_text: str) -> tuple[bool, str]:
+    path = state / "session_baseline.json"
+    reasons = []
+    prep_time = ""
+    try:
+        base = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        base = {}
+        reasons.append("baseline was not written")
+    if base.get("prep_done") is not True or base.get("prep_late") is not False:
+        reasons.append(f"baseline prep_done={base.get('prep_done')} prep_late={base.get('prep_late')}")
+    prep_time = str(base.get("prep_time") or "")
+    if prep_time != "08:15":
+        reasons.append(f"prep_time {prep_time or '(missing)'}")
+    if "LATE PREP" in log_text:
+        reasons.append("the on-time prep was marked late")
+    if "Morning briefing OK" not in log_text and "Pre-market briefing generated" not in log_text:
+        reasons.append("the 08:15 brief did not run")
+    if "Traceback" in log_text:
+        reasons.append("the loop traceback'd")
+    evidence = f"prep_time {prep_time or 'missing'} prep_late=false"
+    return not reasons, evidence if not reasons else evidence + " | " + "; ".join(reasons)
+
+
+def _grade_k_restart(log_text: str) -> tuple[bool, str]:
+    discord = Path(DISCORD_PATH).read_text(encoding="utf-8") if DISCORD_PATH else ""
+    reasons = []
+    if "Prep already completed today" not in log_text:
+        reasons.append("the restart did not see today's prep")
+    if "LATE PREP" in log_text or "Chief of Staff" in log_text:
+        reasons.append("the restart generated another brief")
+    if "Night harvest missing" in log_text or "Triggering background scrapers" in log_text:
+        reasons.append("the restart ran the night harvest")
+    if "LATE PREP" in discord:
+        reasons.append("a LATE PREP post was written")
+    if "Traceback" in log_text:
+        reasons.append("the loop traceback'd")
+    evidence = "restart left the 08:15 prep in place"
+    return not reasons, evidence if not reasons else evidence + " | " + "; ".join(reasons)
+
+
+def _clear_harvest_flag(news: Path) -> None:
+    conn = sqlite3.connect(news)
+    try:
+        conn.execute("DELETE FROM night_harvest_flag")
+        conn.commit()
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+
+
 def _load_snapshot(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -1809,6 +1905,8 @@ def _run_named(name: str, snapshot_path: Path, state: Path | None, state_out: Pa
         work = Path(tempfile.mkdtemp(prefix=f"rehearsal-{name or 'base'}-"))
         news, _hedge = _prepare_env(work)
     _arm_chaos_env()
+    if name == "k":
+        _clear_harvest_flag(news)
     DISCORD_PATH = str(work / "discord.txt")
     LOG_PATH = str(work / "loop.log")
     print(f"[rehearsal] scenario {name or 'base'} temp {work}", file=sys.stderr)
@@ -1830,9 +1928,17 @@ def _run_named(name: str, snapshot_path: Path, state: Path | None, state_out: Pa
         ok, evidence = _grade_i(news, log_text)
     elif name == "j":
         ok, evidence = _grade_j(news, log_text)
+    elif name == "k":
+        ok, evidence = _grade_k(news, log_text)
+    elif name == "k_ontime":
+        ok, evidence = _grade_k_ontime(work, log_text)
+    elif name == "k_restart":
+        ok, evidence = _grade_k_restart(log_text)
     else:
         print(f"{name}. FAIL — no grader")
         return 1
+    if state_out is not None:
+        state_out.write_text(str(work), encoding="utf-8")
     label = "g" if name in ("g1", "g2") else name
     phase = f" ({name})" if name in ("g1", "g2") else ""
     mark = "PASS" if ok else "FAIL"
@@ -1900,11 +2006,19 @@ def main() -> int:
     if code != 0:
         return code
     state = Path(state_out.read_text(encoding="utf-8").strip())
-    for name in ("g2", "h", "i", "j"):
+    for name in ("g2", "h", "i", "j", "k"):
         code = _spawn(name, snapshot_path, state=state if name == "g2" else None)
         if code != 0:
             return code
-    print("[rehearsal] a–j passed on database copies. Live files were not restarted.")
+    ontime_out = hold / "k-ontime-state.txt"
+    code = _spawn("k_ontime", snapshot_path, state_out=ontime_out)
+    if code != 0:
+        return code
+    ontime_state = Path(ontime_out.read_text(encoding="utf-8").strip())
+    code = _spawn("k_restart", snapshot_path, state=ontime_state)
+    if code != 0:
+        return code
+    print("[rehearsal] a–k passed on database copies. Live files were not restarted.")
     return 0
 
 
