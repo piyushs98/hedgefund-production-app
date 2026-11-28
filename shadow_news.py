@@ -588,29 +588,25 @@ def _is_fomc(kind, name) -> bool:
 
 
 def slots_for(release_at: datetime, kind, name, window_after_min=None) -> list[Slot]:
-    """One statement slot. The standard window ends 5 minutes after release.
+    """One statement slot. The search runs from 1 minute before release
+    through 10 minutes after, unless the row sets a longer close.
 
-    A longer window, used for a Chair speech, closes at release plus
-    window_after_min. The call is 15 seconds after that close so the
-    search end_time is not in the future, and the retry is 5 minutes
-    later. The 13:35 CT presser slot is unchanged and only arms for FOMC.
+    The call is 15 seconds after that close. X rejects an end_time that
+    is not at least 10 seconds before the request, which is what the old
+    release-plus-3 call did. The retry is 5 minutes later. The 13:35 CT
+    presser slot is unchanged and only arms for FOMC.
     """
-    after = 5
+    after = 10
     if window_after_min is not None:
         try:
             after = int(window_after_min)
         except (TypeError, ValueError):
-            after = 5
+            after = 10
         if after < 1:
-            after = 5
-    if after == 5:
-        call_at = release_at + timedelta(minutes=3)
-        retry_at = release_at + timedelta(minutes=8)
-        window_end = release_at + timedelta(minutes=5)
-    else:
-        call_at = release_at + timedelta(minutes=after, seconds=15)
-        retry_at = call_at + timedelta(minutes=5)
-        window_end = release_at + timedelta(minutes=after)
+            after = 10
+    call_at = release_at + timedelta(minutes=after, seconds=15)
+    retry_at = call_at + timedelta(minutes=5)
+    window_end = release_at + timedelta(minutes=after)
     statement = Slot(
         name="statement",
         call_at=call_at,
@@ -1559,6 +1555,11 @@ def start_shadow_thread(holidays) -> None:
     with _start_lock:
         if _started:
             return
+        try:
+            import shadow_calendar
+            shadow_calendar.seed_confirmed(_db_path(None))
+        except Exception as exc:
+            print(f"[Shadow] calendar seed failed: {type(exc).__name__}")
         days = frozenset(holidays or ())
         thread = threading.Thread(
             target=_loop,

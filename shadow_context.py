@@ -226,9 +226,27 @@ def _pick_event(entry_at: datetime, events: list[dict]) -> dict | None:
     return pool[-1]
 
 
+def _is_actual_post(item: dict) -> bool:
+    """A print that carries a parsed actual, or the word ACTUAL.
+
+    A forecast-only preview loses to either of those.
+    """
+    if item.get("actual"):
+        return True
+    text = f"{item.get('raw_text') or ''} {item.get('title') or ''}"
+    return re.search(r"\bACTUAL\b", text, re.I) is not None
+
+
+def _prefer_actual(rows: list[dict]) -> list[dict]:
+    rows = sorted(rows, key=lambda item: item.get("published_at") or "")
+    preferred = [item for item in rows if _is_actual_post(item)]
+    return preferred or rows
+
+
 def _pick_item(event_id: str, items: list[dict]) -> dict | None:
-    rows = [item for item in items if item.get("event_id") == event_id]
-    rows.sort(key=lambda item: item.get("published_at") or "")
+    rows = _prefer_actual(
+        [item for item in items if item.get("event_id") == event_id]
+    )
     for item in rows:
         if item.get("actual") is not None or item.get("forecast") is not None:
             return item
@@ -249,8 +267,9 @@ def _component_of(item: dict) -> str | None:
 
 
 def _pick_named(rows: list[dict], component: str) -> dict | None:
-    matched = [item for item in rows if _component_of(item) == component]
-    matched.sort(key=lambda item: item.get("published_at") or "")
+    matched = _prefer_actual(
+        [item for item in rows if _component_of(item) == component]
+    )
     for item in matched:
         if item.get("actual") is not None or item.get("forecast") is not None:
             return item

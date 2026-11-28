@@ -36,6 +36,12 @@ class CalendarTests(unittest.TestCase):
             "census-durable-2026-11-25": (8, 30, 1, None),
             "census-homes-2026-11-25": (10, 0, 2, None),
             "fed-beige-2026-11-25": (14, 0, 2, None),
+            "ism-mfg-2026-12-01": (10, 0, 1, None),
+            "dol-claims-2026-12-03": (8, 30, 1, None),
+            "ism-svc-2026-12-03": (10, 0, 1, None),
+            "bls-jobs-2026-12-04": (8, 30, 1, None),
+            "fed-decision-2026-12-09": (14, 0, 1, None),
+            "fed-warsh-2026-12-09": (14, 30, 2, 30),
         }
         self.assertEqual(set(ids), set(expected))
         for row in shadow_calendar.CONFIRMED:
@@ -137,6 +143,69 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(spec.retry_at - spec.call_at, timedelta(minutes=5))
         self.assertEqual(row["keywords"], ["Warsh", "Fed"])
         self.assertEqual(row["tz_source"], "agency convention")
+
+    def test_standard_window_closes_before_the_call(self):
+        row = next(
+            item for item in shadow_calendar.CONFIRMED
+            if item["event_id"] == "dol-claims-2026-12-03"
+        )
+        release = shadow_news.first_squawk.parse_time(row["release_at"])
+        spec = shadow_news.slots_for(
+            release, row["kind"], row["name"], row["window_after_min"]
+        )[0]
+        self.assertEqual(spec.window_start, release - timedelta(minutes=1))
+        self.assertEqual(spec.window_end, release + timedelta(minutes=10))
+        self.assertEqual(spec.call_at, spec.window_end + timedelta(seconds=15))
+        self.assertEqual(spec.retry_at - spec.call_at, timedelta(minutes=5))
+        jobs = next(
+            item for item in shadow_calendar.CONFIRMED
+            if item["event_id"] == "bls-jobs-2026-12-04"
+        )
+        self.assertEqual(jobs["keywords"], ["payrolls", "nonfarm", "unemployment"])
+        ism = next(
+            item for item in shadow_calendar.CONFIRMED
+            if item["event_id"] == "ism-mfg-2026-12-01"
+        )
+        self.assertEqual(ism["keywords"], ["ISM", "manufacturing PMI", "services PMI"])
+
+    def test_an_actual_post_beats_an_earlier_preview(self):
+        release = _at(2026, 12, 3, 13, 30)
+        events = [
+            {
+                "event_id": "dol-claims-2026-12-03",
+                "name": "Unemployment Insurance Weekly Claims",
+                "release_at": release,
+                "kind": "macro",
+                "tier": 1,
+            }
+        ]
+        items = [
+            {
+                "event_id": "dol-claims-2026-12-03",
+                "actual": None,
+                "forecast": "198K",
+                "prior": None,
+                "published_at": "2026-12-03T13:29:00Z",
+                "raw_text": "US INITIAL JOBLESS CLAIMS EST 198K COMING UP",
+            },
+            {
+                "event_id": "dol-claims-2026-12-03",
+                "actual": "203K",
+                "forecast": "198K",
+                "prior": "200K",
+                "published_at": "2026-12-03T13:31:17Z",
+                "raw_text": "US INITIAL JOBLESS CLAIMS ACTUAL: 203K (EST 198K; PREV 200K)",
+            },
+        ]
+        tag = shadow_context.tag_trade(
+            direction="CALL",
+            score=76,
+            entry_at=release + timedelta(hours=1),
+            events=events,
+            items=items,
+        )
+        self.assertEqual(tag["actual"], "203K")
+        self.assertEqual(tag["forecast"], "198K")
 
 
 class TagTests(unittest.TestCase):

@@ -32,7 +32,13 @@ _FIELD = {
 # Label before the number. A clock such as "8:30 EST" is not a forecast:
 # EST is not read when it follows the number.
 _FORECAST_ALIAS = re.compile(
-    rf"\b(?:EST|EXP|CONSENSUS)\b\s*:?\s*({_NUMBER})(?![\d%A-Za-z])",
+    rf"\b(?:EST|EXP|CONSENSUS)\b\.?\s*:?\s*({_NUMBER})(?![\d%A-Za-z])",
+    re.I,
+)
+# First Squawk compact print: "OCT: 0.2% (EST 0.1%; PREV 0.8%)".
+# The number before the parenthesis is the actual. A clock is not.
+_LEADING_ACTUAL = re.compile(
+    rf"({_NUMBER})(?![\d%A-Za-z])\s*\(\s*(?:EST|EXP|CONSENSUS|FORECAST)\b",
     re.I,
 )
 _PRIOR_LABEL = re.compile(
@@ -73,7 +79,7 @@ def parse_release_numbers(text: str) -> tuple[str | None, str | None, str | None
     either side of the number. A missing token stays None.
     """
     raw = text or ""
-    actual = _first_number(raw, (_FIELD["actual"],))
+    actual = _first_number(raw, (_FIELD["actual"], _LEADING_ACTUAL))
     forecast = _first_number(raw, (_FIELD["forecast"], _FORECAST_ALIAS))
     prior = _first_number(raw, (_FIELD["prior"], _PRIOR_LABEL, _PRIOR_AFTER))
     return actual, forecast, prior
@@ -124,8 +130,8 @@ def parse_time(raw) -> datetime | None:
 
 
 def statement_window(release_at: datetime) -> tuple[datetime, datetime]:
-    """Release minus 1 minute through release plus 5 minutes, inclusive."""
-    return release_at - timedelta(minutes=1), release_at + timedelta(minutes=5)
+    """Release minus 1 minute through release plus 10 minutes, inclusive."""
+    return release_at - timedelta(minutes=1), release_at + timedelta(minutes=10)
 
 
 def utc_iso(moment: datetime) -> str:

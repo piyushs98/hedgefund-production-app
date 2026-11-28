@@ -232,13 +232,13 @@ class SquawkTests(unittest.TestCase):
             ), 30
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db,
             key="test-key",
             client=client,
         )
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 8, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 15, 15, tzinfo=UTC),
             db_path=self.db,
             key="test-key",
             client=client,
@@ -246,7 +246,7 @@ class SquawkTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["query"], "from:FirstSquawk (CPI OR inflation) -is:retweet")
         self.assertEqual(calls[0]["start_time"], "2026-11-16T18:59:00Z")
-        self.assertEqual(calls[0]["end_time"], "2026-11-16T19:05:00Z")
+        self.assertEqual(calls[0]["end_time"], "2026-11-16T19:10:00Z")
         with sqlite3.connect(self.db) as conn:
             row = conn.execute(
                 """SELECT source, actual, forecast, prior, raw_text, event_id, url, published_at
@@ -278,7 +278,7 @@ class SquawkTests(unittest.TestCase):
             return 200, _search_body("21", "2026-11-16T19:02:00Z", text), 12
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db,
             key="test-key",
             client=client,
@@ -297,27 +297,27 @@ class SquawkTests(unittest.TestCase):
             calls.append(params)
             return 200, json.dumps({"meta": {"result_count": 0}}), 10
 
-        primary = datetime(2026, 11, 16, 19, 3, tzinfo=UTC)
+        primary = datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC)
         shadow_news.consider_squawk(primary, db_path=self.db, key="k", client=client)
         shadow_news.consider_squawk(
             primary + timedelta(minutes=4), db_path=self.db, key="k", client=client
         )
         self.assertEqual(len(calls), 1)
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 8, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 15, 15, tzinfo=UTC),
             db_path=self.db,
             key="k",
             client=client,
         )
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 9, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 16, 15, tzinfo=UTC),
             db_path=self.db,
             key="k",
             client=client,
         )
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["start_time"], "2026-11-16T18:59:00Z")
-        self.assertEqual(calls[0]["end_time"], "2026-11-16T19:05:00Z")
+        self.assertEqual(calls[0]["end_time"], "2026-11-16T19:10:00Z")
         self.assertEqual(calls[1]["start_time"], calls[0]["start_time"])
         self.assertEqual(calls[1]["end_time"], calls[0]["end_time"])
         with sqlite3.connect(self.db) as conn:
@@ -357,13 +357,13 @@ class SquawkTests(unittest.TestCase):
             raise AssertionError("called without a token")
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db,
             key="",
             client=client,
         )
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 8, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 15, 15, tzinfo=UTC),
             db_path=self.db,
             key="",
             client=client,
@@ -387,7 +387,7 @@ class SquawkTests(unittest.TestCase):
             calls.append(params)
             if len(calls) == 1:
                 self.assertEqual(params["start_time"], "2026-11-16T18:59:00Z")
-                self.assertEqual(params["end_time"], "2026-11-16T19:05:00Z")
+                self.assertEqual(params["end_time"], "2026-11-16T19:10:00Z")
                 created = "2026-11-16T19:01:00Z"
                 text = "FED HOLDS"
             else:
@@ -398,7 +398,7 @@ class SquawkTests(unittest.TestCase):
             return 200, _search_body(str(len(calls)), created, text), 12
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         shadow_news.consider_squawk(
@@ -426,7 +426,7 @@ class SquawkTests(unittest.TestCase):
             raise AssertionError("called")
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         with sqlite3.connect(self.db) as conn:
@@ -438,7 +438,7 @@ class SquawkTests(unittest.TestCase):
             raise AssertionError("called")
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         with sqlite3.connect(self.db) as conn:
@@ -464,17 +464,17 @@ class SquawkTests(unittest.TestCase):
                 }), 4
             return 200, _search_body("55", "2026-11-16T19:02:00Z", "payrolls 1"), 4
 
-        at_release = datetime(2026, 11, 16, 19, 3, tzinfo=UTC)
+        at_release = datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC)
         shadow_news.consider_squawk(at_release, db_path=self.db, key="k", client=client)
         self.assertEqual(calls, ["from:FirstSquawk (CPI OR inflation) -is:retweet"])
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 4, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 11, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         self.assertEqual(len(calls), 2)
         self.assertIn("payrolls", calls[1])
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 8, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 15, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         self.assertEqual(len(calls), 2)
@@ -506,7 +506,7 @@ class SquawkTests(unittest.TestCase):
             return 429, "{}", 3
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         shadow_news.consider_squawk(
@@ -538,11 +538,11 @@ class SquawkTests(unittest.TestCase):
             }), 3
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 8, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 15, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         self.assertEqual(len(calls), 1)
@@ -563,17 +563,17 @@ class SquawkTests(unittest.TestCase):
             calls.append(params["start_time"])
             return 500, json.dumps({"title": "Internal Server Error"}), 3
 
-        primary = datetime(2026, 11, 16, 19, 3, tzinfo=UTC)
+        primary = datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC)
         shadow_news.consider_squawk(primary, db_path=self.db, key="k", client=client)
         shadow_news.consider_squawk(
             primary + timedelta(minutes=4), db_path=self.db, key="k", client=client
         )
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 8, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 15, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 9, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 16, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         self.assertEqual(len(calls), 2)
@@ -593,7 +593,7 @@ class SquawkTests(unittest.TestCase):
             raise TimeoutError("slow")
 
         shadow_news.consider_squawk(
-            datetime(2026, 11, 16, 19, 3, tzinfo=UTC),
+            datetime(2026, 11, 16, 19, 10, 15, tzinfo=UTC),
             db_path=self.db, key="k", client=client,
         )
         with sqlite3.connect(self.db) as conn:

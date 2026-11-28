@@ -66,6 +66,22 @@ class ReleaseNumberTests(unittest.TestCase):
             parse_release_numbers("The print is at 8:30 EST"),
             (None, None, None),
         )
+        self.assertEqual(
+            parse_release_numbers(
+                "US RETAIL SALES ADVANCE (M/M) OCT: 0.2% (EST 0.1%; PREV 0.8%)"
+            ),
+            ("0.2%", "0.1%", "0.8%"),
+        )
+        self.assertEqual(
+            parse_release_numbers(
+                "US INITIAL JOBLESS CLAIMS NOV 14: 203K (EST 198K; PREV 200K; PREV R 202K)"
+            ),
+            ("203K", "198K", "200K"),
+        )
+        self.assertEqual(
+            parse_release_numbers("US OCT. INDUSTRIAL PRODUCTION FALLS 0.4% M/M; EST. +0.1%"),
+            (None, "+0.1%", None),
+        )
 
     def test_ppi_components_stay_on_their_own_series(self):
         posts = (
