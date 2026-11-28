@@ -34,6 +34,19 @@ def init_db():
             UNIQUE(ticker, title) ON CONFLICT IGNORE
         )
         """)
+        cols = {row[1] for row in cursor.execute("PRAGMA table_info(headlines)")}
+        if "shadow" not in cols:
+            cursor.execute(
+                "ALTER TABLE headlines ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0"
+            )
+        # Company-news rows are shadow. Futures percents and First Squawk stay unmarked.
+        cursor.execute("""
+            UPDATE headlines SET shadow=1
+            WHERE IFNULL(shadow, 0)=0
+              AND sector IN ('Tech', 'Macro', 'Politics', 'Fallback')
+              AND IFNULL(ticker, '') NOT IN ('ES=F', 'NQ=F')
+              AND IFNULL(publisher, '') != 'First Squawk'
+        """)
         
         # Create Innovation Hub unified table
         cursor.execute("""
@@ -75,7 +88,7 @@ def init_db():
         """)
         conn.commit()
 
-def save_headline(ticker, sector, publisher, title, sentiment_score=None):
+def save_headline(ticker, sector, publisher, title, sentiment_score=None, *, shadow=False):
     """
     Inserts a new headline record into the database.
     If the combination of ticker and title already exists, it is ignored.
@@ -86,6 +99,7 @@ def save_headline(ticker, sector, publisher, title, sentiment_score=None):
         publisher (str): The news publisher (e.g., Reuters).
         title (str): The headline text.
         sentiment_score (float, optional): Score calculated for sentiment.
+        shadow (bool): Nightly company-news rows. The scorer does not read them.
 
     Returns:
         bool: True if inserted successfully, False if ignored (duplicate).
@@ -96,9 +110,9 @@ def save_headline(ticker, sector, publisher, title, sentiment_score=None):
         with sqlite3.connect(DB_PATH, timeout=30.0) as conn:
             cursor = conn.cursor()
             cursor.execute("""
-            INSERT INTO headlines (ticker, sector, publisher, title, sentiment_score)
-            VALUES (?, ?, ?, ?, ?)
-            """, (ticker.upper(), sector, publisher, title, sentiment_score))
+            INSERT INTO headlines (ticker, sector, publisher, title, sentiment_score, shadow)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """, (ticker.upper(), sector, publisher, title, sentiment_score, 1 if shadow else 0))
             conn.commit()
             # Rowcount is 1 if inserted, 0 if ignored due to constraint
             success = cursor.rowcount > 0

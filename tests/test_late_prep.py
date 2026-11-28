@@ -85,7 +85,7 @@ class TestCatchUpPrep(unittest.TestCase):
         et, ct = _pair(9, 43)
         state = self._state()
         master_bot.catch_up_late_prep(et, ct, state)
-        master_bot.run_night_harvest.assert_called_once()
+        master_bot.run_night_harvest.assert_called_once_with(include_futures=False)
         night_mode.mark_harvested.assert_called_once()
         master_bot.generate_morning_briefing.assert_called_once_with(
             banner="LATE PREP at 09:43 CT (missed 08:15)"

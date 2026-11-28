@@ -616,26 +616,49 @@ def flush_news_fallback_errors(where: str) -> None:
     )
 
 
-def ensure_news_context(ticker, breaker=None):
-    """DB-first news for the score.
+# Measured news-off input. Nov 12 and Nov 16 scored this sentence.
+# Nightly Tech/Macro/Politics rows stay in the database with shadow=1.
+NEWS_PARITY_TEXT = "No recent headlines or historical news found."
 
-    The returned string is the measured input: other publishers on the
-    90-day read. An empty read returns the placeholder and does not call
-    Yahoo. First Squawk lines are stored and staged for the shadow log.
-    They are not part of the string this returns.
+
+def ensure_news_context(ticker, breaker=None):
+    """The string the scorer receives. Always the measured placeholder.
+
+    Database contents do not change the return. This does not call Yahoo.
+    First Squawk lines are still staged for the shadow log. Company
+    headlines, including shadow-tagged nightly scraper rows, are not
+    returned and are not passed to the scorer.
     """
-    raw = get_historical_context(ticker, days=90)
-    scored, squawk = _split_squawk(raw)
-    _stage_squawk(ticker, squawk)
-    if scored.strip():
-        _note_news_ok()
-        return scored
-    # Measurement sessions scored this sentence after the Yahoo news call
-    # failed. Do not call Yahoo. A live GraphQL headline would change S.
-    print(
-        f"[{ticker}] No news in database. Yahoo news fallback is not called."
-    )
-    return "No recent headlines or historical news found."
+    _ = breaker
+    try:
+        raw = get_historical_context(ticker, days=90)
+        _company, squawk = _split_squawk(raw)
+        _stage_squawk(ticker, squawk)
+    except Exception as exc:
+        print(f"[{ticker}] squawk stage skipped: {type(exc).__name__}: {exc}")
+    return NEWS_PARITY_TEXT
+
+
+def check_news_parity(tickers) -> bool:
+    """Boot guard. Every name must return the placeholder, or no full scan runs."""
+    names = list(tickers or [])
+    bad = []
+    for ticker in names:
+        got = ensure_news_context(ticker)
+        if got != NEWS_PARITY_TEXT:
+            bad.append(str(ticker))
+    if bad:
+        print(f"[news] CRITICAL: NEWS PARITY BROKEN ({', '.join(bad)})")
+        try:
+            import broadcaster
+            broadcaster.send_discord_alert(
+                "🚨 **CRITICAL: NEWS PARITY BROKEN**", critical=True
+            )
+        except Exception as send_err:
+            print(f"[news] parity alarm failed: {send_err}")
+        return False
+    print(f"[news] parity check passed ({len(names)}): {NEWS_PARITY_TEXT}")
+    return True
 
 
 # ==========================================
@@ -876,13 +899,25 @@ OUTPUT RULES (strict):
 # 🔁 SHARED PORTFOLIO SCAN  (was duplicated twice before)
 # ==========================================
 
-def run_night_harvest():
+def run_night_harvest(*, include_futures: bool = True):
+    """Evening harvest writes futures. A late-start catch-up does not.
+
+    ``include_futures=False`` still refreshes the earnings calendar and the
+    other scrapers. It does not call ``fetch_overnight_futures``, so no
+    ES/NQ row is written. The scheduled night-mode call keeps the default.
+    """
     print("[System State] Triggering background scrapers...")
     try:
         # Earnings first so the one crumb attempt lands on the blackout
         # calendar. A 429 suppresses the rest of this pass.
         scrape_earnings_calendar(TICKERS)
-        fetch_overnight_futures()
+        if include_futures:
+            fetch_overnight_futures()
+        else:
+            print(
+                "[System State] Late harvest: earnings refresh only. "
+                "Overnight futures are not written."
+            )
         scrape_tech_sector()
         scrape_macro_finance()
         scrape_politics_government()
@@ -1648,7 +1683,7 @@ def catch_up_late_prep(now, now_cdt, state: dict) -> None:
         print(f"[System State] Night harvest already done for {key}.")
     else:
         print(f"[System State] Night harvest missing for {key}. Running it before prep.")
-        run_night_harvest()
+        run_night_harvest(include_futures=False)
         night_mode.mark_harvested(key)
     if state.get("heartbeat_prep_date") != now_cdt.date():
         try:
@@ -1849,6 +1884,18 @@ def run_macro_loop():
             shadow_news.start_shadow_thread(NYSE_HOLIDAYS)
         except Exception as shadow_err:
             print(f"[Shadow] thread not started: {type(shadow_err).__name__}")
+
+    try:
+        news_parity_ok = check_news_parity(TICKERS)
+    except Exception as parity_err:
+        news_parity_ok = False
+        print(f"[news] CRITICAL: NEWS PARITY BROKEN ({parity_err})")
+        try:
+            broadcaster.send_discord_alert(
+                "🚨 **CRITICAL: NEWS PARITY BROKEN**", critical=True
+            )
+        except Exception as send_err:
+            print(f"[news] parity alarm failed: {send_err}")
 
     while True:
         try:
@@ -2088,7 +2135,10 @@ def run_macro_loop():
                         "exit/carry only."
                     )
                     need_full = False
-                if full_llm_intraday:
+                if not news_parity_ok and (need_full or full_llm_intraday):
+                    print("[news] NEWS PARITY BROKEN — full scan skipped")
+                    need_full = False
+                if news_parity_ok and full_llm_intraday:
                     print("[System State] FULL_LLM_INTRADAY=true — heavy portfolio scan.")
                     run_portfolio_scan(
                         morning_macro_context,
@@ -2096,7 +2146,7 @@ def run_macro_loop():
                         include_session_open_context=True,
                     )
                     last_full_scan_mono = time.monotonic()
-                elif need_full:
+                elif news_parity_ok and need_full:
                     print(
                         "[System State] FULL SCAN (score/admit) — single Discord table; "
                         "no Midday Macro header on this payload."

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -1794,7 +1795,16 @@ def _grade_k(news: Path, log_text: str) -> tuple[bool, str]:
         reasons.append(f"CLEAN did not count the missed scans: {clean}")
     if "Traceback" in log_text:
         reasons.append("the loop traceback'd")
+    futures_vals = re.findall(r"30-MIN SCAN [^\n]* ES=F ([^%\s]+)%", log_text)
+    if not futures_vals:
+        reasons.append("no scan logged a futures percent")
+    elif any(val != "None" for val in futures_vals):
+        reasons.append(f"futures_pct was {futures_vals[:4]}")
+    if "Overnight futures are not written." not in log_text:
+        reasons.append("the late harvest did not skip the futures write")
     evidence = clean or "CLEAN missing"
+    if not reasons and futures_vals:
+        evidence = f"{evidence}; futures_pct None x{len(futures_vals)}"
     return not reasons, evidence if not reasons else evidence + " | " + "; ".join(reasons)
 
 

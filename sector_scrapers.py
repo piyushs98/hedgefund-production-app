@@ -75,7 +75,7 @@ def scrape_tech_sector():
                 for article in articles:
                     title, publisher = extract_article_info(article)
                     if title and title != "Unknown Title":
-                        saved = save_headline(ticker, "Tech", publisher, title)
+                        saved = save_headline(ticker, "Tech", publisher, title, shadow=True)
                         if saved:
                             count += 1
         except Exception as e:
@@ -105,7 +105,7 @@ def scrape_macro_finance():
                 for article in articles:
                     title, publisher = extract_article_info(article)
                     if title and title != "Unknown Title":
-                        saved = save_headline(ticker, "Macro", publisher, title)
+                        saved = save_headline(ticker, "Macro", publisher, title, shadow=True)
                         if saved:
                             count += 1
         except Exception as e:
@@ -142,7 +142,7 @@ def scrape_politics_government():
                         # Verify if the headline matches macro policy keywords
                         if any(kw in title_lower for kw in keywords):
                             # Save under a unified "FED" symbol in the Politics sector
-                            saved = save_headline("FED", "Politics", publisher, title)
+                            saved = save_headline("FED", "Politics", publisher, title, shadow=True)
                             if saved:
                                 count += 1
         except Exception as e:

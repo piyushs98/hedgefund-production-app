@@ -308,7 +308,8 @@ class EnsureNewsWindowTests(unittest.TestCase):
                 mock.patch.object(master_bot.yf, "Ticker") as ticker:
             scored = master_bot.ensure_news_context("NVDA")
         ticker.assert_not_called()
-        self.assertIn("REUTERS NOTES", scored)
+        self.assertEqual(scored, "No recent headlines or historical news found.")
+        self.assertNotIn("REUTERS NOTES", scored)
         self.assertNotIn("NVIDIA", scored)
         staged = squawk_shadow.take("NVDA")
         self.assertIn("NVIDIA BEATS", staged)

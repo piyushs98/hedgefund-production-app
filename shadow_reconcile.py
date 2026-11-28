@@ -142,6 +142,17 @@ def _write(now, day: date) -> None:
     reliability.seal_ledger()
     print(f"[reconcile] {final}")
     _post(final, incomplete)
+    _alarm_if_news_on(line)
+
+
+def _alarm_if_news_on(line: str) -> None:
+    """A session that scored real headlines is not the restored news-off book."""
+    if "|news=ok|" not in f"|{line}|":
+        return
+    alarm = "🚨 **CRITICAL: NEWS PARITY BROKEN**"
+    print(f"[reconcile] {alarm}")
+    import broadcaster
+    broadcaster.send_discord_alert(alarm, critical=True)
 
 
 def _backup_clause(day: date) -> str:
