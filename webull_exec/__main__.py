@@ -12,6 +12,7 @@ from webull_exec.broker import AccountSuffixError, SdkBroker, mask_id, scrub
 from webull_exec.clock import now_ct
 from webull_exec.engine import Engine
 from webull_exec.envfile import load_dotenv, read_mode
+from webull_exec.limits import equity_line
 from webull_exec.mode import orders_allowed, status_line
 from webull_exec.notify import Notifier
 from webull_exec.paper import close_for, opens
@@ -90,7 +91,7 @@ def main(argv: list[str] | None = None) -> None:
         halt = db_path.with_name("webull_exec.halt")
         notify = Notifier(store, drill=True, drill_log=db_path.with_name("drill-notify.log"))
         account_suffix = suffix
-    print("[webull] " + status_line())
+    print("[webull] " + status_line() + " " + equity_line(store.cumulative_pnl()))
     while True:
         _refresh_mode(env_path)
         if store.killed() or not _should_connect(store, halt):

@@ -21,6 +21,11 @@ MAX_OPEN = 3
 MAX_PREMIUM = 7.50
 DAILY_STOP_R = -3.0
 CUMULATIVE_LOSS = -1000.0
+START_EQUITY_DEFAULT = 10000.0
+RISK_PER_TRADE = 0.015
+CUMULATIVE_LOSS_FRACTION = 0.10
+REVIEW_FRACTION = 0.85
+FLOOR_FRACTION = 0.75
 ENTRY_WAIT_S = 60
 EXIT_REPRICE_S = 30
 EXIT_CRITICAL_S = 120
@@ -52,3 +57,55 @@ def stop_limit_price(stop: float) -> float:
 
 def money(price: float) -> str:
     return f"{float(price):.2f}"
+
+
+def start_equity() -> float:
+    """EXECUTOR_START_EQUITY. Blank, non-numeric, and non-positive fall back to 10000."""
+    raw = (os.environ.get("EXECUTOR_START_EQUITY") or "").strip()
+    if not raw:
+        return START_EQUITY_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        return START_EQUITY_DEFAULT
+    if value <= 0:
+        return START_EQUITY_DEFAULT
+    return value
+
+
+def account_equity(realized_pnl: float) -> float:
+    return start_equity() + float(realized_pnl)
+
+
+def daily_loss_limit() -> float:
+    """Dollar −3R on the tracked book. −$450 at a $10,000 start."""
+    one_r = round(start_equity() * RISK_PER_TRADE, 2)
+    return round(DAILY_STOP_R * one_r, 2)
+
+
+def cumulative_loss_cap() -> float:
+    """−10% of the start. −$1,000 at $10,000. CUMULATIVE_LOSS is that base only."""
+    return round(-CUMULATIVE_LOSS_FRACTION * start_equity(), 2)
+
+
+def review_level() -> float:
+    return round(REVIEW_FRACTION * start_equity(), 2)
+
+
+def floor_level() -> float:
+    return round(FLOOR_FRACTION * start_equity(), 2)
+
+
+def _book_dollars(amount: float) -> str:
+    rounded = round(float(amount), 2)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return f"${round(rounded):,}"
+    return f"${rounded:,.2f}"
+
+
+def equity_line(realized_pnl: float = 0.0) -> str:
+    """equity $10,000 → $X (+/−Y%). Whole dollars, one decimal percent."""
+    start = start_equity()
+    equity = account_equity(realized_pnl)
+    pct = 0.0 if not start else (equity - start) / start * 100.0
+    return f"equity {_book_dollars(start)} → {_book_dollars(equity)} ({pct:+.1f}%)"

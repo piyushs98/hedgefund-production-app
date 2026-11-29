@@ -8,7 +8,6 @@ from webull_exec.clock import at_or_after, entry_block, flat_at, now_ct
 from webull_exec.envfile import set_mode_off
 from webull_exec.mode import orders_allowed
 from webull_exec.limits import (
-    CUMULATIVE_LOSS,
     DAILY_STOP_R,
     ENTRY_WAIT_S,
     EXIT_CRITICAL_S,
@@ -16,8 +15,14 @@ from webull_exec.limits import (
     MAX_OPEN,
     MAX_PREMIUM,
     TICKERS,
+    account_equity,
     configured_stop_type,
+    cumulative_loss_cap,
+    daily_loss_limit,
+    equity_line,
+    floor_level,
     other_stop_type,
+    review_level,
     stop_limit_price,
 )
 from webull_exec.orders import entry_limit, protective_stop, sell_limit
@@ -78,6 +83,8 @@ class Engine:
         self.baseline: set[str] = set()
         self._last_reconcile: datetime | None = None
         self._last_heartbeat: datetime | None = None
+        self._sweep_marked = False
+        self._sweep_open = False
 
     def boot(self, now: datetime) -> None:
         self.baseline = {row.trade_id for row in self.paper_opens()}
@@ -113,6 +120,7 @@ class Engine:
         self._clock(now)
         self._entries(now)
         self._manage(now)
+        self._finish_sweep(now)
         self._maybe_reconcile(now)
         self._loss_caps(now)
 
@@ -139,8 +147,13 @@ class Engine:
         if entry_block(now):
             return
         day = now_ct(now).date().isoformat()
-        if self.store.daily_r(day) <= DAILY_STOP_R:
-            self.notify.critical(f"daily-stop-{day}", f"daily R {self.store.daily_r(day):.3f} blocks new entries")
+        r_today = self.store.daily_r(day)
+        if r_today <= DAILY_STOP_R:
+            self.notify.critical(f"daily-stop-{day}", f"daily R {r_today:.3f} blocks new entries")
+            return
+        loss = self.store.daily_pnl(day)
+        if loss <= daily_loss_limit():
+            self.notify.critical(f"daily-stop-{day}", f"daily loss {loss:.2f} blocks new entries")
             return
         open_n = len(self.store.open_intents())
         for paper in self.paper_opens():
@@ -166,7 +179,24 @@ class Engine:
             return "stop"
         if open_n >= MAX_OPEN:
             return "max_open"
+        debit = abs(float(paper.entry_ask)) * 100.0
+        equity = account_equity(self.store.cumulative_pnl())
+        if round(self._committed_debit() + debit, 2) > round(equity, 2):
+            return "buying_power"
         return None
+
+    def _committed_debit(self) -> float:
+        """Premium already committed on open intents. One contract each."""
+        total = 0.0
+        for row in self.store.open_intents():
+            raw = row.get("fill_price")
+            if raw is None or raw == "":
+                raw = row.get("entry_ask")
+            try:
+                total += abs(float(raw)) * 100.0
+            except (TypeError, ValueError):
+                continue
+        return total
 
     def _miss(self, paper, reason: str) -> None:
         self.store.upsert_intent(
@@ -502,13 +532,36 @@ class Engine:
             self._flatten_all(now)
         sweep = flat_at(day).hour * 60 + flat_at(day).minute + 5
         wall = ct.hour * 60 + ct.minute
+        self._sweep_marked = False
+        self._sweep_open = False
         if wall >= sweep and not self.store.saw_sweep(day_s):
             self.store.mark_sweep(day_s)
+            self._sweep_marked = True
             positions = self.broker.positions()
+            self._sweep_open = bool(positions)
             if positions:
                 self.notify.critical("sweep-" + day_s, "sweep still open. " + _describe(positions, []))
-            else:
-                self.notify.info("sweep-" + day_s, "FLAT CONFIRMED (0 positions)")
+
+    def _finish_sweep(self, now: datetime) -> None:
+        """Report after exits booked on this tick are in the realized P&L."""
+        if not self._sweep_marked:
+            return
+        ct = now_ct(now)
+        line = equity_line(self.store.cumulative_pnl())
+        day_s = ct.date().isoformat()
+        if not self._sweep_open:
+            self.notify.info("sweep-" + day_s, f"FLAT CONFIRMED (0 positions) {line}")
+        report_key = "report:" + day_s
+        if self.store.get_control(report_key) != "1":
+            self.store.set_control(report_key, "1")
+            self.notify.info("report-" + day_s, f"DAILY {day_s} {line}")
+        if ct.weekday() != 4:
+            return
+        week = ct.strftime("%G-W%V")
+        week_key = "week:" + week
+        if self.store.get_control(week_key) != "1":
+            self.store.set_control(week_key, "1")
+            self.notify.info("week-" + week, f"WEEKLY {week} {line}")
 
     def _flatten_all(self, now: datetime) -> None:
         for row in list(self.store.open_intents()):
@@ -536,14 +589,27 @@ class Engine:
         self._last_heartbeat = now
         self.notify.heartbeat()
 
+    def _disable(self) -> bool:
+        """Turn the executor off once. False when it was already off."""
+        if self.store.disabled():
+            return False
+        self.store.set_control("disabled", "1")
+        self._write_halt()
+        if self.env_path is not None:
+            set_mode_off(self.env_path)
+        return True
+
     def _loss_caps(self, now: datetime) -> None:
         pnl = self.store.cumulative_pnl()
-        if pnl <= CUMULATIVE_LOSS and not self.store.disabled():
-            self.store.set_control("disabled", "1")
-            self._write_halt()
-            if self.env_path is not None:
-                set_mode_off(self.env_path)
+        equity = account_equity(pnl)
+        line = equity_line(pnl)
+        if pnl <= cumulative_loss_cap() and self._disable():
             self.notify.critical("loss-cap", f"cumulative loss {pnl:.2f} disables the executor")
+        if equity <= floor_level():
+            self._disable()
+            self.notify.critical("account-floor", f"account floor {line}")
+        elif equity <= review_level():
+            self.notify.critical("account-review", f"account review {line}")
 
     def _write_halt(self) -> None:
         if self.halt_path is None:

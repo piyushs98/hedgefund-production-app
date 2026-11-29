@@ -8,7 +8,7 @@ import io
 import os
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import session_clock
@@ -16,7 +16,16 @@ from webull_exec.broker import AccountSuffixError, BrokerError, choose_account
 from webull_exec.clock import entry_block
 from webull_exec.envfile import read_mode, set_mode_off
 from webull_exec.kill import flatten, shutdown
-from webull_exec.limits import configured_stop_type, stop_limit_price
+from webull_exec.limits import (
+    configured_stop_type,
+    cumulative_loss_cap,
+    daily_loss_limit,
+    equity_line,
+    floor_level,
+    review_level,
+    start_equity,
+    stop_limit_price,
+)
 from webull_exec.notify import Notifier
 from webull_exec.orders import entry_with_stop
 from webull_exec.paper import PaperOpen
@@ -159,8 +168,10 @@ class EngineCase(unittest.TestCase):
     def setUp(self):
         self._old_mode = os.environ.get("EXECUTION_MODE")
         self._old_stop = os.environ.get("WEBULL_STOP_TYPE")
+        self._old_equity = os.environ.get("EXECUTOR_START_EQUITY")
         os.environ["EXECUTION_MODE"] = "sandbox"
         os.environ.pop("WEBULL_STOP_TYPE", None)
+        os.environ.pop("EXECUTOR_START_EQUITY", None)
         self.addCleanup(self._restore_mode)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -192,6 +203,10 @@ class EngineCase(unittest.TestCase):
             os.environ.pop("WEBULL_STOP_TYPE", None)
         else:
             os.environ["WEBULL_STOP_TYPE"] = self._old_stop
+        if self._old_equity is None:
+            os.environ.pop("EXECUTOR_START_EQUITY", None)
+        else:
+            os.environ["EXECUTOR_START_EQUITY"] = self._old_equity
 
     def alerts(self):
         return [row["message"] for row in self.store.conn.execute("SELECT message FROM alerts")]
@@ -425,7 +440,12 @@ class EngineCase(unittest.TestCase):
         exit_id = self.store.intent("t1")["exit_client_order_id"]
         self.broker.fill_exit(exit_id, 1.80)
         self.engine.tick(ct(self.day, 14, 50))
-        self.assertTrue(any(msg == "FLAT CONFIRMED (0 positions)" for msg in self.alerts()))
+        line = equity_line(-20)
+        msgs = self.alerts()
+        self.assertIn(f"FLAT CONFIRMED (0 positions) {line}", msgs)
+        self.assertIn(f"DAILY {self.day.isoformat()} {line}", msgs)
+        self.assertFalse(any(msg.startswith("WEEKLY ") for msg in msgs))
+        self.assertEqual(line, "equity $10,000 → $9,980 (-0.2%)")
 
     def test_sweep_names_an_open_position(self):
         self.engine.boot(ct(self.day, 14, 40))
@@ -470,6 +490,115 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(self.env.read_text(encoding="utf-8").splitlines()[0], "EXECUTION_MODE=off")
         self.assertIn("OTHER=keep", self.env.read_text(encoding="utf-8"))
         self.assertTrue(self.halt.exists())
+
+    def test_tracked_equity_defaults_to_10000(self):
+        self.assertEqual(start_equity(), 10000.0)
+        self.assertEqual(daily_loss_limit(), -450.0)
+        self.assertEqual(cumulative_loss_cap(), -1000.0)
+        self.assertEqual(review_level(), 8500.0)
+        self.assertEqual(floor_level(), 7500.0)
+        self.assertEqual(equity_line(0), "equity $10,000 → $10,000 (+0.0%)")
+        self.assertEqual(equity_line(-1500), "equity $10,000 → $8,500 (-15.0%)")
+        self.assertEqual(equity_line(-2500), "equity $10,000 → $7,500 (-25.0%)")
+        self.assertEqual(equity_line(150), "equity $10,000 → $10,150 (+1.5%)")
+        for bad in ("", "nope", "0", "-5"):
+            os.environ["EXECUTOR_START_EQUITY"] = bad
+            self.assertEqual(start_equity(), 10000.0, bad)
+        os.environ["EXECUTOR_START_EQUITY"] = "20000"
+        self.assertEqual(equity_line(0), "equity $20,000 → $20,000 (+0.0%)")
+        self.assertEqual(daily_loss_limit(), -900.0)
+        self.assertEqual(cumulative_loss_cap(), -2000.0)
+        self.assertEqual(review_level(), 17000.0)
+        self.assertEqual(floor_level(), 15000.0)
+
+    def test_dollar_daily_stop_blocks_without_disabling(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.store.add_realized("old", self.day.isoformat(), -450.0, -1.0)
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        self.assertIsNone(self.store.intent("t1"))
+        self.assertTrue(any("daily loss -450.00 blocks new entries" in msg for msg in self.alerts()))
+        self.assertIsNone(self.store.get_control("disabled"))
+        self.assertFalse(self.halt.exists())
+        self.assertEqual(self.env.read_text(encoding="utf-8").splitlines()[0], "EXECUTION_MODE=sandbox")
+
+    def test_buying_power_stops_at_tracked_equity(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        stamp = ct(self.day, 10, 0).astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        self.store.upsert_intent({
+            "trade_id": "open1",
+            "ticker": "QQQ",
+            "option_type": "CALL",
+            "strike": 400.0,
+            "expiration": "2026-12-18",
+            "entry_ask": 98.0,
+            "stop_price": 80.0,
+            "entry_score": 90.0,
+            "state": "working",
+            "entry_client_order_id": "w-open1",
+            "combo": 0,
+            "repriced": 0,
+            "submitted_at": stamp,
+        })
+        self.paper.append(paper(
+            trade_id="open1",
+            ticker="QQQ",
+            strike=400.0,
+            expiration="2026-12-18",
+            entry_ask=98.0,
+            stop_loss=80.0,
+            entry_score=90.0,
+        ))
+        self.paper.append(paper(trade_id="t-over", entry_ask=2.01))
+        self.engine.tick(ct(self.day, 10, 0))
+        self.assertEqual(self.store.intent("t-over")["miss_reason"], "buying_power")
+        self.assertEqual(self.store.intent("open1")["state"], "working")
+        self.assertFalse(any(call[0][0]["side"] == "BUY" for call in self.broker.placed))
+        self.paper.append(paper(trade_id="t-fit", entry_ask=2.00))
+        self.engine.tick(ct(self.day, 10, 0))
+        self.assertEqual(self.store.intent("t-fit")["state"], "working")
+        buys = [call for call in self.broker.placed if call[0][0]["side"] == "BUY"]
+        self.assertEqual(len(buys), 1)
+        self.assertEqual(buys[0][0][0]["limit_price"], "2.00")
+
+    def test_review_at_8500_pages_and_the_loss_cap_disables(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.store.add_realized("old", "2026-12-01", -1500.0, -1.0)
+        self.engine.tick(ct(self.day, 10, 0))
+        msgs = self.alerts()
+        self.assertEqual(self.store.get_control("disabled"), "1")
+        self.assertTrue(any("cumulative loss -1500.00 disables the executor" in msg for msg in msgs))
+        self.assertTrue(any("account review equity $10,000 → $8,500 (-15.0%)" in msg for msg in msgs))
+        self.assertFalse(any("account floor" in msg for msg in msgs))
+        self.assertTrue(self.halt.exists())
+        self.assertEqual(self.env.read_text(encoding="utf-8").splitlines()[0], "EXECUTION_MODE=off")
+        self.assertIn("OTHER=keep", self.env.read_text(encoding="utf-8"))
+
+    def test_floor_at_7500_disables_and_pages(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.store.add_realized("old", "2026-12-01", -2500.0, -1.0)
+        self.engine.tick(ct(self.day, 10, 0))
+        msgs = self.alerts()
+        self.assertEqual(self.store.get_control("disabled"), "1")
+        self.assertTrue(any("cumulative loss -2500.00 disables the executor" in msg for msg in msgs))
+        self.assertTrue(any("account floor equity $10,000 → $7,500 (-25.0%)" in msg for msg in msgs))
+        self.assertFalse(any("account review" in msg for msg in msgs))
+        self.assertTrue(self.halt.exists())
+        self.assertEqual(self.env.read_text(encoding="utf-8").splitlines()[0], "EXECUTION_MODE=off")
+        self.assertIn("OTHER=keep", self.env.read_text(encoding="utf-8"))
+
+    def test_friday_sweep_posts_the_weekly_equity_line(self):
+        friday = date(2026, 12, 4)
+        self.assertEqual(friday.weekday(), 4)
+        self.engine.boot(ct(friday, 14, 40))
+        self.engine.tick(ct(friday, 14, 50))
+        line = equity_line(0)
+        week = ct(friday, 14, 50).strftime("%G-W%V")
+        msgs = self.alerts()
+        self.assertEqual(line, "equity $10,000 → $10,000 (+0.0%)")
+        self.assertIn(f"FLAT CONFIRMED (0 positions) {line}", msgs)
+        self.assertIn(f"DAILY {friday.isoformat()} {line}", msgs)
+        self.assertIn(f"WEEKLY {week} {line}", msgs)
 
     def test_kill_switch(self):
         self.broker.orders["resting"] = {

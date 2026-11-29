@@ -303,6 +303,13 @@ class Store:
         row = self.conn.execute("SELECT COALESCE(SUM(pnl_dollars), 0) AS pnl FROM realized").fetchone()
         return float(row["pnl"] or 0)
 
+    def daily_pnl(self, chicago_date: str) -> float:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(pnl_dollars), 0) AS pnl FROM realized WHERE chicago_date = ?",
+            (chicago_date,),
+        ).fetchone()
+        return float(row["pnl"] or 0)
+
     def alert_once(self, key: str, kind: str, message: str) -> bool:
         """Record and return True the first time ``key`` is raised."""
         if self.get_control("alert:" + key) == "1":
