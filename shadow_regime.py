@@ -678,12 +678,22 @@ def quotes_from_spark(payload, now) -> dict | None:
             block = response
         if not isinstance(block, dict):
             continue
+        meta = block.get("meta") if isinstance(block.get("meta"), dict) else {}
         if not symbol:
-            meta = block.get("meta") if isinstance(block.get("meta"), dict) else {}
             symbol = str(meta.get("symbol") or "").upper()
         if not symbol:
             continue
         quote = quote_from_bars(_bars_from_chart_block(block), now)
+        # Spark's 1-minute quote carries close and omits open. previousClose
+        # is on the same payload. The 08:30 open still wins when it is present.
+        if quote["open"] is None:
+            quote["open"] = _float_or_none(
+                meta.get("previousClose")
+                if meta.get("previousClose") is not None
+                else meta.get("chartPreviousClose")
+            )
+        if quote["price"] is None:
+            quote["price"] = _float_or_none(meta.get("fulldayPrice"))
         if quote["open"] is None or quote["price"] is None:
             continue
         quotes[symbol] = quote

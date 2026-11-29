@@ -262,6 +262,27 @@ class RegimeMathTests(unittest.TestCase):
         self.assertEqual(quotes["QQQ"]["open"], 400.0)
         self.assertEqual(quotes["QQQ"]["price"], 401.5)
         self.assertIsNone(shadow_regime.quotes_from_spark({"spark": {}}, NOW))
+        # The live spark payload has close and previousClose, and no open.
+        closed = {
+            "spark": {
+                "result": [{
+                    "symbol": "AAPL",
+                    "response": [{
+                        "meta": {"previousClose": 99.0, "fulldayPrice": 101.0},
+                        "timestamp": [open_ts, later],
+                        "indicators": {"quote": [{"close": [100.0, 101.5]}]},
+                    }],
+                }]
+            }
+        }
+        prior = shadow_regime.quotes_from_spark(closed, NOW)
+        self.assertEqual(prior["AAPL"]["open"], 99.0)
+        self.assertEqual(prior["AAPL"]["price"], 101.5)
+        payload["spark"]["result"][0]["response"][0]["meta"] = {
+            "previousClose": 1.0,
+        }
+        kept = shadow_regime.quotes_from_spark(payload, NOW)
+        self.assertEqual(kept["QQQ"]["open"], 400.0)
 
 
 class RegimeStoreTests(unittest.TestCase):
