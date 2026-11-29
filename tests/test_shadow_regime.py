@@ -214,8 +214,25 @@ class RegimeMathTests(unittest.TestCase):
         )
         self.assertEqual(row["breadth_up"], 2)
         self.assertEqual(row["breadth_down"], 2)
+        self.assertIsNone(row["breadth_basis"])
         self.assertEqual(row["qqq_vs_spy"], "opposite")
         self.assertEqual(row["iwm_vs_spy"], "same")
+        for name in quotes:
+            quotes[name]["basis"] = "open"
+        same = shadow_regime.measure(
+            spy, [], [], quotes, now=NOW, atr=None, prior_close=None,
+            tickers=list(config.TICKERS),
+        )
+        self.assertEqual(same["breadth_basis"], "open")
+        quotes["AAPL"]["basis"] = "prev_close"
+        mixed = shadow_regime.measure(
+            spy, [], [], quotes, now=NOW, atr=None, prior_close=None,
+            tickers=list(config.TICKERS),
+        )
+        self.assertEqual(
+            mixed["breadth_basis"],
+            "QQQ=open,IWM=open,AAPL=prev_close,MSFT=open",
+        )
 
     def test_vix_open_is_not_taken_from_a_later_bar(self):
         late = [_bar(8, 31, open=15, high=16, low=15, close=16, volume=1)]
@@ -259,8 +276,9 @@ class RegimeMathTests(unittest.TestCase):
             }
         }
         quotes = shadow_regime.quotes_from_spark(payload, NOW)
-        self.assertEqual(quotes["QQQ"]["open"], 400.0)
+        self.assertEqual(quotes["QQQ"]["open"], 400.2)
         self.assertEqual(quotes["QQQ"]["price"], 401.5)
+        self.assertEqual(quotes["QQQ"]["basis"], "open")
         self.assertIsNone(shadow_regime.quotes_from_spark({"spark": {}}, NOW))
         # The live spark payload has close and previousClose, and no open.
         closed = {
@@ -276,13 +294,48 @@ class RegimeMathTests(unittest.TestCase):
             }
         }
         prior = shadow_regime.quotes_from_spark(closed, NOW)
-        self.assertEqual(prior["AAPL"]["open"], 99.0)
+        self.assertEqual(prior["AAPL"]["open"], 100.0)
         self.assertEqual(prior["AAPL"]["price"], 101.5)
+        self.assertEqual(prior["AAPL"]["basis"], "open")
         payload["spark"]["result"][0]["response"][0]["meta"] = {
             "previousClose": 1.0,
         }
         kept = shadow_regime.quotes_from_spark(payload, NOW)
-        self.assertEqual(kept["QQQ"]["open"], 400.0)
+        self.assertEqual(kept["QQQ"]["open"], 400.2)
+        self.assertEqual(kept["QQQ"]["basis"], "open")
+        early = int(datetime(2026, 11, 16, 13, 0, tzinfo=timezone.utc).timestamp())
+        before = {
+            "spark": {
+                "result": [{
+                    "symbol": "MSFT",
+                    "response": [{
+                        "meta": {"previousClose": 99.0, "fulldayPrice": 101.0},
+                        "timestamp": [early],
+                        "indicators": {"quote": [{"close": [50.0]}]},
+                    }],
+                }]
+            }
+        }
+        fallen = shadow_regime.quotes_from_spark(before, NOW)
+        self.assertEqual(fallen["MSFT"]["open"], 99.0)
+        self.assertEqual(fallen["MSFT"]["price"], 101.0)
+        self.assertEqual(fallen["MSFT"]["basis"], "prev_close")
+        late = int(datetime(2026, 11, 16, 14, 45, tzinfo=timezone.utc).timestamp())
+        after = {
+            "spark": {
+                "result": [{
+                    "symbol": "IWM",
+                    "response": [{
+                        "meta": {"previousClose": 1.0},
+                        "timestamp": [late],
+                        "indicators": {"quote": [{"close": [50.0]}]},
+                    }],
+                }]
+            }
+        }
+        opened = shadow_regime.quotes_from_spark(after, NOW)
+        self.assertEqual(opened["IWM"]["open"], 50.0)
+        self.assertEqual(opened["IWM"]["basis"], "open")
 
 
 class RegimeStoreTests(unittest.TestCase):
@@ -352,6 +405,50 @@ class RegimeStoreTests(unittest.TestCase):
         self.assertEqual(health[0]["status"], "fail")
         self.assertEqual(health[0]["detail"], "RuntimeError")
         self.assertNotIn("nope", health[0]["detail"])
+        self.assertIsNone(rows[0]["breadth_basis"])
+
+    def test_breadth_basis_is_stored_and_added_to_an_old_table(self):
+        conn = sqlite3.connect(self.db)
+        conn.execute(
+            """
+            CREATE TABLE regime_marks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_date TEXT NOT NULL,
+                scanned_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+        shadow_regime.ensure_regime_schema(self.db)
+        columns = {
+            row[1]
+            for row in _read(self.db, "PRAGMA table_info(regime_marks)")
+        }
+        self.assertIn("breadth_basis", columns)
+
+        fresh = os.path.join(self.tmp.name, "fresh.db")
+
+        def fetch(_now):
+            return {
+                "spy_bars": [],
+                "vix_bars": [],
+                "vix1d_bars": [],
+                "quotes": {
+                    "SPY": {"open": 100.0, "price": 101.0, "basis": "open"},
+                    "QQQ": {"open": 50.0, "price": 49.0, "basis": "prev_close"},
+                },
+                "health": [],
+            }
+
+        shadow_regime.mark_full_scan(NOW, db_path=fresh, fetch=fetch, timeout_s=2)
+        stored = _read(
+            fresh,
+            "SELECT breadth_up, breadth_down, breadth_basis FROM regime_marks",
+        )
+        self.assertEqual(stored[0]["breadth_up"], 1)
+        self.assertEqual(stored[0]["breadth_down"], 1)
+        self.assertEqual(stored[0]["breadth_basis"], "SPY=open,QQQ=prev_close")
 
     def test_a_slow_fetch_returns_before_the_worker_finishes(self):
         def fetch(_now):

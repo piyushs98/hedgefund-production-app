@@ -58,6 +58,7 @@ MARK_FIELDS = (
     "vix1d_change",
     "breadth_up",
     "breadth_down",
+    "breadth_basis",
     "qqq_vs_spy",
     "iwm_vs_spy",
     "atr_14",
@@ -453,6 +454,33 @@ def breadth_counts(quotes, tickers):
     return up, down
 
 
+def breadth_basis(quotes, tickers) -> str | None:
+    """``open`` or ``prev_close`` when every counted ticker used that basis.
+
+    A mix is ``SYMBOL=open`` pairs in ticker order. A counted ticker with
+    no basis leaves the field NULL.
+    """
+    if not isinstance(quotes, dict):
+        return None
+    found = []
+    for name in tickers:
+        quote = quotes.get(name)
+        if not isinstance(quote, dict):
+            continue
+        if _move_pct(quote.get("open"), quote.get("price")) is None:
+            continue
+        basis = quote.get("basis")
+        if basis not in ("open", "prev_close"):
+            return None
+        found.append((name, basis))
+    if not found:
+        return None
+    kinds = {basis for _name, basis in found}
+    if len(kinds) == 1:
+        return found[0][1]
+    return ",".join(f"{name}={basis}" for name, basis in found)
+
+
 def quote_from_bars(bars, now) -> dict:
     prepared, _now_ct = _prepare(bars, now)
     return {"open": _session_open(prepared), "price": _last_close(prepared)}
@@ -518,6 +546,7 @@ def measure(spy_bars, vix_bars, vix1d_bars, quotes, *, now, atr, prior_close, ti
     up, down = breadth_counts(quotes, names)
     row["breadth_up"] = up
     row["breadth_down"] = down
+    row["breadth_basis"] = breadth_basis(quotes, names)
     qqq = quotes.get("QQQ") if isinstance(quotes, dict) else None
     iwm = quotes.get("IWM") if isinstance(quotes, dict) else None
     qqq_move = _move_pct(
@@ -655,8 +684,22 @@ def _bars_from_chart_block(block) -> list:
     return bars
 
 
+def _first_rth_close(bars):
+    """First 1-minute close at or after 08:30 CT. Bars are already in that window."""
+    for bar in bars:
+        close = _float_or_none(bar.get("close"))
+        if close is not None:
+            return close
+    return None
+
+
 def quotes_from_spark(payload, now) -> dict | None:
-    """One spark payload to {symbol: {open, price}}. A bad payload is None."""
+    """One spark payload to {symbol: {open, price, basis}}. A bad payload is None.
+
+    ``open`` is the first 1-minute close at or after 08:30 CT, and ``basis``
+    is ``open``. ``previousClose`` is used only when that close is absent,
+    and ``basis`` is then ``prev_close``.
+    """
     if not isinstance(payload, dict):
         return None
     spark = payload.get("spark") if "spark" in payload else payload
@@ -683,20 +726,22 @@ def quotes_from_spark(payload, now) -> dict | None:
             symbol = str(meta.get("symbol") or "").upper()
         if not symbol:
             continue
-        quote = quote_from_bars(_bars_from_chart_block(block), now)
-        # Spark's 1-minute quote carries close and omits open. previousClose
-        # is on the same payload. The 08:30 open still wins when it is present.
-        if quote["open"] is None:
-            quote["open"] = _float_or_none(
-                meta.get("previousClose")
-                if meta.get("previousClose") is not None
-                else meta.get("chartPreviousClose")
-            )
-        if quote["price"] is None:
-            quote["price"] = _float_or_none(meta.get("fulldayPrice"))
-        if quote["open"] is None or quote["price"] is None:
+        prepared, _now_ct = _prepare(_bars_from_chart_block(block), now)
+        price = _last_close(prepared)
+        open_ = _first_rth_close(prepared)
+        if open_ is not None:
+            basis = "open"
+        else:
+            prior = meta.get("previousClose")
+            if prior is None:
+                prior = meta.get("chartPreviousClose")
+            open_ = _float_or_none(prior)
+            basis = "prev_close" if open_ is not None else None
+        if price is None:
+            price = _float_or_none(meta.get("fulldayPrice"))
+        if open_ is None or price is None:
             continue
-        quotes[symbol] = quote
+        quotes[symbol] = {"open": open_, "price": price, "basis": basis}
     return quotes
 
 
@@ -737,6 +782,14 @@ def _has_table(conn, name: str) -> bool:
     return row is not None
 
 
+def _ensure_column(conn, table: str, column: str, decl: str) -> None:
+    if not _has_table(conn, table):
+        return
+    have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in have:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
 def ensure_regime_schema(db_path) -> None:
     import shadow_news
     try:
@@ -774,6 +827,7 @@ def ensure_regime_schema(db_path) -> None:
                 vix1d_change REAL,
                 breadth_up INTEGER,
                 breadth_down INTEGER,
+                breadth_basis TEXT,
                 qqq_vs_spy TEXT,
                 iwm_vs_spy TEXT,
                 atr_14 REAL,
@@ -787,6 +841,7 @@ def ensure_regime_schema(db_path) -> None:
             ON regime_marks (session_date, scanned_at)
             """
         )
+        _ensure_column(conn, "regime_marks", "breadth_basis", "TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS regime_entry_tags (
@@ -825,6 +880,7 @@ def ensure_regime_schema(db_path) -> None:
                 vix1d_change REAL,
                 breadth_up INTEGER,
                 breadth_down INTEGER,
+                breadth_basis TEXT,
                 qqq_vs_spy TEXT,
                 iwm_vs_spy TEXT,
                 atr_14 REAL,
@@ -832,6 +888,7 @@ def ensure_regime_schema(db_path) -> None:
             )
             """
         )
+        _ensure_column(conn, "regime_entry_tags", "breadth_basis", "TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS day_labels (
