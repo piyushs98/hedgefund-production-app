@@ -21,6 +21,7 @@ from webull_exec.limits import (
     daily_loss_limit,
     equity_line,
     floor_level,
+    money,
     other_stop_type,
     review_level,
     stop_limit_price,
@@ -55,6 +56,64 @@ def _same(pos: dict, intent: dict) -> bool:
         )
     except (TypeError, ValueError):
         return False
+
+
+_MISS_TEXT = {
+    "unfilled_60s": "unfilled 60 s",
+    "after_1345": "after 13:45",
+    "daily_stop": "daily stop",
+    "paper_close": "paper close",
+    "stop_hit": "stop hit",
+}
+
+
+def _contract(obj) -> str:
+    if isinstance(obj, dict):
+        ticker = obj.get("ticker")
+        expiration = obj.get("expiration")
+        option_type = obj.get("option_type")
+        strike = obj.get("strike")
+    else:
+        ticker = obj.ticker
+        expiration = obj.expiration
+        option_type = obj.option_type
+        strike = obj.strike
+    kind = str(option_type or "").upper()
+    if kind.startswith("C"):
+        kind = "CALL"
+    elif kind.startswith("P"):
+        kind = "PUT"
+    try:
+        strike_s = f"{float(strike):g}"
+    except (TypeError, ValueError):
+        strike_s = str(strike)
+    return f"{ticker} {str(expiration or '')[:10]} {kind} {strike_s}"
+
+
+def _score(value) -> str:
+    if value is None or value == "":
+        return "n/a"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if number == int(number):
+        return str(int(number))
+    return f"{number:.1f}"
+
+
+def _signed_dollars(value) -> str:
+    if value is None:
+        return "n/a"
+    number = float(value)
+    sign = "+" if number >= 0 else "-"
+    return f"{sign}${abs(number):,.2f}"
+
+
+def _signed_r(value) -> str:
+    if value is None:
+        return "n/a"
+    return f"{float(value):+.2f}"
 
 
 def _describe(positions: list[dict], orders: list[dict]) -> str:
@@ -102,6 +161,7 @@ class Engine:
             row["state"] = "boot_flattened"
             row["miss_reason"] = "boot"
             self.store.upsert_intent(row)
+            self._note_miss(row, "boot")
         self.boot_done = True
         self._last_reconcile = now
         self._last_heartbeat = now
@@ -144,16 +204,21 @@ class Engine:
     def _entries(self, now: datetime) -> None:
         if self.store.disabled() or not orders_allowed():
             return
-        if entry_block(now):
+        blocked = entry_block(now)
+        if blocked:
+            if blocked == "after_1345":
+                self._miss_unseen("after_1345")
             return
         day = now_ct(now).date().isoformat()
         r_today = self.store.daily_r(day)
         if r_today <= DAILY_STOP_R:
             self.notify.critical(f"daily-stop-{day}", f"daily R {r_today:.3f} blocks new entries")
+            self._miss_unseen("daily_stop")
             return
         loss = self.store.daily_pnl(day)
         if loss <= daily_loss_limit():
             self.notify.critical(f"daily-stop-{day}", f"daily loss {loss:.2f} blocks new entries")
+            self._miss_unseen("daily_stop")
             return
         open_n = len(self.store.open_intents())
         for paper in self.paper_opens():
@@ -216,6 +281,42 @@ class Engine:
             }
         )
         print(f"[webull] miss {paper.ticker} {paper.trade_id} {reason}")
+        self._note_miss(paper, reason)
+
+    def _miss_unseen(self, reason: str) -> None:
+        for paper in self.paper_opens():
+            if paper.trade_id in self.baseline or paper.trade_id in self.store.known_ids():
+                continue
+            self._miss(paper, reason)
+
+    def _note_miss(self, obj, reason: str) -> None:
+        self.notify.note(f"MISSED: {_contract(obj)} {_MISS_TEXT.get(reason, reason)}")
+
+    def _note_filled(self, row: dict, price, now: datetime) -> None:
+        elapsed = _elapsed(now, row.get("submitted_at"))
+        seconds = 0 if elapsed is None else max(0, int(round(elapsed)))
+        fill = "n/a"
+        try:
+            if price is not None and price != "":
+                fill = money(float(price))
+        except (TypeError, ValueError):
+            fill = "n/a"
+        self.notify.note(f"FILLED: {_contract(row)} fill {fill} in {seconds}s")
+
+    def _note_stop_hit(self, row: dict, now: datetime) -> bool:
+        client_id = row.get("stop_client_order_id")
+        if not client_id:
+            return False
+        status = self.broker.order_status(client_id)
+        state = str(status.get("status") or "").upper()
+        qty = float(status.get("filled_qty") or 0)
+        if state != "FILLED" and qty < 1:
+            return False
+        price = status.get("avg_price")
+        if price is None or price == "":
+            price = row.get("stop_price")
+        self._record_flat(row, price, now, "stop_hit")
+        return True
 
     def _submit_entry(self, paper, now: datetime) -> None:
         day = now_ct(now).date().strftime("%Y%m%d")
@@ -245,10 +346,14 @@ class Engine:
         result = self.broker.place(plain, None)
         self.store.remember_order(buy_id, paper.trade_id, "entry", plain[0], result, "ack" if result.get("ok") else "rejected")
         if result.get("ok"):
+            self.notify.note(
+                f"ORDER: {_contract(paper)} limit {money(float(paper.entry_ask))} score {_score(paper.entry_score)}"
+            )
             return
         row["state"] = "rejected"
         row["miss_reason"] = "rejected"
         self.store.upsert_intent(row)
+        self._note_miss(paper, "rejected")
 
     def _pending(self, client_order_id: str, trade_id: str, intent: str, request: dict) -> None:
         """Insert the id before the HTTP call so a crash cannot mint a second one."""
@@ -279,6 +384,8 @@ class Engine:
             elif state == "filled_unprotected":
                 self._manage_unprotected(row, now, live_ids)
             elif state == "protected":
+                if self._note_stop_hit(row, now):
+                    continue
                 if row["trade_id"] not in live_ids:
                     self._start_exit(row, now, "paper_close")
             elif state == "exiting":
@@ -294,6 +401,7 @@ class Engine:
             if price is not None and row.get("entry_ask") is not None:
                 self.store.add_slippage(row["entry_client_order_id"], row["trade_id"], "buy", float(row["entry_ask"]), float(price))
             self.store.mark_order(row["entry_client_order_id"], "FILLED", fill_price=row["fill_price"], filled=True)
+            self._note_filled(row, price, now)
             if row["state"] == "filled_unprotected":
                 self._place_stop(row, now)
             return
@@ -312,6 +420,7 @@ class Engine:
             row["miss_reason"] = "unfilled_60s" if not gone else "paper_gone"
             self.store.upsert_intent(row)
             print(f"[webull] miss {row['ticker']} {row['trade_id']} {row['miss_reason']}")
+            self._note_miss(row, row["miss_reason"])
 
     def _on_partial(self, row: dict, status: dict, now: datetime) -> None:
         self.broker.cancel(row["entry_client_order_id"])
@@ -321,6 +430,7 @@ class Engine:
             row["filled_at"] = _utc(now)
             row["fill_price"] = None if status.get("avg_price") is None else str(status.get("avg_price"))
             self.store.upsert_intent(row)
+            self._note_filled(row, status.get("avg_price"), now)
             if row["state"] == "filled_unprotected":
                 self._place_stop(row, now)
             return
@@ -328,6 +438,7 @@ class Engine:
         row["miss_reason"] = "partial"
         self.store.upsert_intent(row)
         print(f"[webull] miss {row['ticker']} {row['trade_id']} partial")
+        self._note_miss(row, "partial")
 
     def _filled(self, row: dict) -> tuple[bool, float | None]:
         status = self.broker.order_status(row["entry_client_order_id"])
@@ -344,16 +455,16 @@ class Engine:
         if row.get("miss_reason") == "no_broker_stop":
             return
         preferred = configured_stop_type()
-        if self._send_stop(row, now, preferred):
+        if self._send_stop(row, now, preferred, fallback=False):
             return
-        if self._send_stop(row, now, other_stop_type(preferred)):
+        if self._send_stop(row, now, other_stop_type(preferred), fallback=True):
             return
         row["state"] = "filled_unprotected"
         row["miss_reason"] = "no_broker_stop"
         self.store.upsert_intent(row)
         self.notify.critical(f"stop-{row['trade_id']}", "POSITION WITHOUT BROKER STOP")
 
-    def _send_stop(self, row: dict, now: datetime, order_type: str) -> bool:
+    def _send_stop(self, row: dict, now: datetime, order_type: str, fallback: bool = False) -> bool:
         day = now_ct(now).date().strftime("%Y%m%d")
         stop_id = self.store.next_id(day, "s")
         limit = stop_limit_price(float(row["stop_price"]))
@@ -375,12 +486,21 @@ class Engine:
             row["state"] = "protected"
             row["miss_reason"] = None
             self.store.upsert_intent(row)
+            stop = money(float(row["stop_price"]))
+            if order_type == "STOP_LOSS":
+                prices = f"stop {stop}"
+            else:
+                prices = f"stop {stop} limit {money(stop_limit_price(float(row['stop_price'])))}"
+            tail = " fallback" if fallback else ""
+            self.notify.note(f"STOP SET: {_contract(row)} {order_type} {prices}{tail}")
             return True
         row["state"] = "filled_unprotected"
         self.store.upsert_intent(row)
         return False
 
     def _manage_unprotected(self, row: dict, now: datetime, live_ids: set[str]) -> None:
+        if self._note_stop_hit(row, now):
+            return
         if row.get("miss_reason") == "no_broker_stop":
             if row["trade_id"] not in live_ids:
                 fresh = self.store.intent(row["trade_id"]) or row
@@ -427,6 +547,8 @@ class Engine:
         )
 
     def _start_exit(self, row: dict, now: datetime, why: str) -> None:
+        if why in ("paper_close", "flatten"):
+            row["miss_reason"] = why
         if row.get("stop_client_order_id"):
             self.broker.cancel(row["stop_client_order_id"])
             self.store.mark_order(row["stop_client_order_id"], "CANCELLED", cancelled=True)
@@ -474,11 +596,11 @@ class Engine:
         status = self.broker.order_status(row["exit_client_order_id"]) if row.get("exit_client_order_id") else {"status": "UNKNOWN", "filled_qty": 0}
         state = str(status.get("status") or "").upper()
         if state == "FILLED" or float(status.get("filled_qty") or 0) >= 1:
-            self._record_flat(row, status.get("avg_price"), now)
+            self._record_flat(row, status.get("avg_price"), now, row.get("miss_reason"))
             return
         still = any(_same(pos, row) for pos in self.broker.positions())
         if row.get("exit_client_order_id") and not still and state in ("CANCELLED", "CANCELED", "FILLED"):
-            self._record_flat(row, status.get("avg_price") or row.get("exit_limit"), now)
+            self._record_flat(row, status.get("avg_price") or row.get("exit_limit"), now, row.get("miss_reason"))
             return
         age_order = _elapsed(now, row.get("exit_order_at")) or 0
         age_exit = _elapsed(now, row.get("exit_started_at")) or 0
@@ -500,7 +622,7 @@ class Engine:
                 f"still open 2 min after exit {row['ticker']} {row['expiration']} {row['option_type']} {row['strike']}",
             )
 
-    def _record_flat(self, row: dict, fill_price, now: datetime) -> None:
+    def _record_flat(self, row: dict, fill_price, now: datetime, reason: str | None = None) -> None:
         price = None
         try:
             if fill_price is not None and fill_price != "":
@@ -521,7 +643,16 @@ class Engine:
             self.store.mark_order(row["exit_client_order_id"], "FILLED", fill_price=None if price is None else str(price), filled=True)
         row["state"] = "flat"
         row["fill_price"] = None if price is None else str(price)
+        label_key = reason or row.get("miss_reason") or "paper_close"
+        if label_key in ("paper_close", "flatten", "stop_hit"):
+            row["miss_reason"] = label_key
         self.store.upsert_intent(row)
+        label = _MISS_TEXT.get(label_key, label_key)
+        self.notify.note(
+            f"CLOSED: {_contract(row)} exit {'n/a' if price is None else money(price)} "
+            f"{label} pnl {_signed_dollars(pnl)} R {_signed_r(r_multiple)} "
+            f"{equity_line(self.store.cumulative_pnl())}"
+        )
 
     def _clock(self, now: datetime) -> None:
         ct = now_ct(now)
@@ -572,6 +703,7 @@ class Engine:
                 row["state"] = "miss"
                 row["miss_reason"] = "flatten"
                 self.store.upsert_intent(row)
+                self._note_miss(row, "flatten")
             elif row["state"] in ("protected", "filled_unprotected"):
                 self._start_exit(row, now, "flatten")
 

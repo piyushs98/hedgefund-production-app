@@ -482,8 +482,10 @@ class EngineCase(unittest.TestCase):
         self.store.add_realized("old", self.day.isoformat(), -400.0, -3.1)
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
-        self.assertIsNone(self.store.intent("t1"))
+        self.assertEqual(self.store.intent("t1")["miss_reason"], "daily_stop")
         self.assertTrue(any("blocks new entries" in msg for msg in self.alerts()))
+        self.assertTrue(any(line.endswith("MISSED: SPY 2026-12-18 CALL 500 daily stop") for line in self.engine.notify.sent))
+        self.assertFalse(any(line.startswith("[WEBULL SANDBOX] ORDER:") for line in self.engine.notify.sent))
         self.store.add_realized("older", "2026-12-01", -600.0, -1.0)
         self.engine.tick(ct(self.day, 10, 1))
         self.assertEqual(self.store.get_control("disabled"), "1")
@@ -516,8 +518,9 @@ class EngineCase(unittest.TestCase):
         self.store.add_realized("old", self.day.isoformat(), -450.0, -1.0)
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
-        self.assertIsNone(self.store.intent("t1"))
+        self.assertEqual(self.store.intent("t1")["miss_reason"], "daily_stop")
         self.assertTrue(any("daily loss -450.00 blocks new entries" in msg for msg in self.alerts()))
+        self.assertTrue(any("daily stop" in line for line in self.engine.notify.sent))
         self.assertIsNone(self.store.get_control("disabled"))
         self.assertFalse(self.halt.exists())
         self.assertEqual(self.env.read_text(encoding="utf-8").splitlines()[0], "EXECUTION_MODE=sandbox")
@@ -655,6 +658,91 @@ class EngineCase(unittest.TestCase):
         later = [call for call in self.broker.placed if call[0][0]["side"] == "BUY"]
         self.assertEqual(len(later), len(buys))
         self.assertTrue(self.broker.cancelled)
+
+    def test_trade_lines_are_one_each_and_keep_criticals(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.broker.autofill = True
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        sent = self.engine.notify.sent
+        self.assertIn("[WEBULL SANDBOX] ORDER: SPY 2026-12-18 CALL 500 limit 2.00 score 85", sent)
+        self.assertIn("[WEBULL SANDBOX] FILLED: SPY 2026-12-18 CALL 500 fill 2.00 in 0s", sent)
+        self.assertIn(
+            "[WEBULL SANDBOX] STOP SET: SPY 2026-12-18 CALL 500 STOP_LOSS_LIMIT stop 1.60 limit 1.47",
+            sent,
+        )
+        self.assertFalse(any("CRITICAL" in line for line in sent))
+        self.paper.clear()
+        self.closes["t1"] = type("C", (), {"exit_bid": 2.40, "reason": "TIME_STOP"})()
+        self.engine.tick(ct(self.day, 10, 5))
+        exit_id = self.store.intent("t1")["exit_client_order_id"]
+        self.broker.fill_exit(exit_id, 2.40)
+        self.engine.tick(ct(self.day, 10, 6))
+        closed = [line for line in self.engine.notify.sent if " CLOSED:" in line]
+        self.assertEqual(len(closed), 1)
+        self.assertIn("exit 2.40 paper close pnl +$40.00 R +1.00", closed[0])
+        self.assertIn("equity $10,000 → $10,040 (+0.4%)", closed[0])
+        self.assertTrue(all(line.startswith("[WEBULL SANDBOX] ") for line in self.engine.notify.sent))
+        self.assertTrue(all("\n" not in line for line in self.engine.notify.sent))
+
+    def test_stop_fallback_is_named(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.broker.reject_types = {"STOP_LOSS_LIMIT"}
+        self.broker.autofill = True
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        stops = [line for line in self.engine.notify.sent if " STOP SET:" in line]
+        self.assertEqual(stops, [
+            "[WEBULL SANDBOX] STOP SET: SPY 2026-12-18 CALL 500 STOP_LOSS stop 1.60 fallback",
+        ])
+
+    def test_stop_hit_closes_without_another_sell(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.broker.autofill = True
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        stop_id = self.store.intent("t1")["stop_client_order_id"]
+        self.broker.orders[stop_id]["status"] = "FILLED"
+        self.broker.orders[stop_id]["filled_qty"] = 1
+        self.broker.orders[stop_id]["avg_price"] = 1.55
+        self.broker.holdings.clear()
+        placed = len(self.broker.placed)
+        self.engine.tick(ct(self.day, 10, 2))
+        self.assertEqual(len(self.broker.placed), placed)
+        self.assertEqual(self.store.intent("t1")["state"], "flat")
+        closed = [line for line in self.engine.notify.sent if " CLOSED:" in line]
+        self.assertEqual(len(closed), 1)
+        self.assertIn("exit 1.55 stop hit pnl -$45.00 R -1.12", closed[0])
+
+    def test_named_miss_reasons(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.paper.append(paper(trade_id="low", entry_score=70))
+        self.paper.append(paper(trade_id="rich", entry_ask=8))
+        self.paper.append(paper(trade_id="today", expiration=self.day.isoformat()))
+        self.engine.tick(ct(self.day, 10, 0))
+        text = "\n".join(self.engine.notify.sent)
+        self.assertIn("MISSED: SPY 2026-12-18 CALL 500 score", text)
+        self.assertIn("MISSED: SPY 2026-12-18 CALL 500 premium", text)
+        self.assertIn("MISSED: SPY 2026-12-02 CALL 500 expiry-day", text)
+        self.paper = [paper()]
+        self.engine.tick(ct(self.day, 13, 45))
+        self.assertIn("MISSED: SPY 2026-12-18 CALL 500 after 13:45", "\n".join(self.engine.notify.sent))
+        self.assertEqual(self.broker.placed, [])
+        self.engine.tick(ct(self.day, 13, 46))
+        self.assertEqual(
+            [line for line in self.engine.notify.sent if "after 13:45" in line],
+            ["[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 after 13:45"],
+        )
+
+    def test_unfilled_60s_line(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        self.engine.tick(ct(self.day, 10, 1))
+        self.assertIn(
+            "[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 unfilled 60 s",
+            self.engine.notify.sent,
+        )
 
     def test_executor_does_not_import_the_paper_bot_or_sdk(self):
         paper_banned = BANNED - {"webull"}
@@ -1164,6 +1252,43 @@ class KillSwitch(unittest.TestCase):
         self.assertEqual(plain_calls, ["plain"])
         self.assertEqual(plain_row["message"], "CRITICAL webull: boot found broker positions")
         self.assertFalse(plain_row["message"].startswith("[DRILL]"))
+
+    def test_drill_trade_line_stays_on_the_file(self):
+        calls = []
+        saved = dict(os.environ)
+        os.environ["EXECUTION_MODE"] = "sandbox"
+        os.environ["DISCORD_WEBHOOK"] = "http://127.0.0.1:9/not-a-webhook"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log = root / "drill-notify.log"
+                drill = Notifier(
+                    Store(root / "exec.db"),
+                    opener=lambda *_a, **_k: calls.append("drill"),
+                    drill=True,
+                    drill_log=log,
+                )
+                drill.note("ORDER: SPY 2026-12-18 CALL 500 limit 2.00 score 85")
+                drill.note("test message, ignore")
+                os.environ["EXECUTION_MODE"] = "live"
+                live = Notifier(Store(root / "live.db"), opener=lambda *_a, **_k: calls.append("live"))
+                live.critical("live-blocked", "live trading is not enabled for this build")
+                live.note("ORDER: SPY test")
+                text = log.read_text(encoding="utf-8")
+                live_alert = live.store.conn.execute("SELECT message FROM alerts").fetchone()["message"]
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertEqual(calls, ["live", "live"])
+        self.assertEqual(
+            text.splitlines(),
+            [
+                "[WEBULL SANDBOX] ORDER: SPY 2026-12-18 CALL 500 limit 2.00 score 85",
+                "[WEBULL SANDBOX] test message, ignore",
+            ],
+        )
+        self.assertEqual(live_alert, "CRITICAL webull: live trading is not enabled for this build")
+        self.assertEqual(live.sent, ["[WEBULL LIVE] ORDER: SPY test"])
 
 
 class OrderShape(unittest.TestCase):

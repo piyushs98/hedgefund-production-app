@@ -1,4 +1,8 @@
-"""CRITICAL and status posts. The paper outbox is not written."""
+"""CRITICAL and status posts. The paper outbox is not written.
+
+Trade lines are one line each and are not deduped. A drill writes them
+to its notify file and does not post them.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,15 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from webull_exec.mode import execution_mode
+
+
+def channel_prefix() -> str:
+    """Sandbox until execution is live. The build still refuses live orders."""
+    if execution_mode() == "live":
+        return "[WEBULL LIVE]"
+    return "[WEBULL SANDBOX]"
+
 
 class Notifier:
     def __init__(self, store, opener=None, *, drill=False, drill_log=None):
@@ -15,6 +28,7 @@ class Notifier:
         self.drill = bool(drill)
         self.drill_log = Path(drill_log) if drill_log else None
         self.opener = opener or urllib.request.urlopen
+        self.sent: list[str] = []
 
     def critical(self, key: str, message: str) -> None:
         text = "CRITICAL webull: " + message
@@ -31,6 +45,16 @@ class Notifier:
         if not self.store.alert_once(key, "INFO", text):
             return
         self._emit(text)
+
+    def note(self, message: str) -> None:
+        """One non-critical trade line. Drill stays on the file."""
+        text = channel_prefix() + " " + " ".join(str(message).split())
+        self.sent.append(text)
+        print(text)
+        if self.drill:
+            self._write_drill(text)
+            return
+        self._discord(text)
 
     def heartbeat(self) -> None:
         if self.drill:
