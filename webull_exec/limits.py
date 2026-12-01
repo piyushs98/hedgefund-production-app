@@ -26,7 +26,7 @@ RISK_PER_TRADE = 0.015
 CUMULATIVE_LOSS_FRACTION = 0.10
 REVIEW_FRACTION = 0.85
 FLOOR_FRACTION = 0.75
-ENTRY_WAIT_S = 60
+ENTRY_WAIT_S = 90
 EXIT_REPRICE_S = 30
 EXIT_CRITICAL_S = 120
 STOP_UNPROTECTED_S = 60
@@ -57,6 +57,34 @@ def stop_limit_price(stop: float) -> float:
 
 def money(price: float) -> str:
     return f"{float(price):.2f}"
+
+
+def entry_limit_price(paper_ask: float, webull_ask: float | None) -> tuple[str | None, str | None]:
+    """Limit is max(paper ask, Webull ask) + $0.05, capped at paper ask × 1.05.
+
+    Returns (limit_text, None). Returns (None, "price_gap") when the Webull
+    ask is missing or the cap is below that ask. The caller must not send.
+    """
+    try:
+        paper = float(paper_ask)
+    except (TypeError, ValueError):
+        return None, "price_gap"
+    if paper <= 0:
+        return None, "price_gap"
+    try:
+        ask = float(webull_ask) if webull_ask is not None else None
+    except (TypeError, ValueError):
+        ask = None
+    if ask is None or ask <= 0:
+        return None, "price_gap"
+    cap = float(money(paper * 1.05))
+    if cap < ask:
+        return None, "price_gap"
+    raw = max(paper, ask) + 0.05
+    limit = min(float(money(raw)), cap)
+    if limit < ask:
+        return None, "price_gap"
+    return money(limit), None
 
 
 def start_equity() -> float:

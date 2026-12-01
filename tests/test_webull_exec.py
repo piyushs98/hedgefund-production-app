@@ -20,6 +20,7 @@ from webull_exec.limits import (
     configured_stop_type,
     cumulative_loss_cap,
     daily_loss_limit,
+    entry_limit_price,
     equity_line,
     floor_level,
     review_level,
@@ -54,8 +55,8 @@ def _imported(node) -> list[str]:
     return []
 
 
-def ct(day: date, hour: int, minute: int) -> datetime:
-    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=session_clock.CHICAGO)
+def ct(day: date, hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=session_clock.CHICAGO)
 
 
 def paper(**overrides) -> PaperOpen:
@@ -86,7 +87,7 @@ class FakeBroker:
         self.reject_types = set()
         self.reject_all = False
         self.bid = 1.25
-        self.ask = 2.55
+        self.ask = 2.00
         self.quote_time = "2026-12-02T16:00:00Z"
         self.autofill = False
 
@@ -222,15 +223,15 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(entry_block(ct(self.day, 13, 45)), "after_1345")
         self.assertEqual(entry_block(ct(date(2026, 11, 27), 10, 0)), "early_close")
 
-    def test_quote_compare_is_logged_and_the_limit_stays_the_paper_price(self):
+    def test_quote_compare_is_logged_and_the_limit_adds_five_cents(self):
         self.engine.boot(ct(self.day, 9, 0))
         self.broker.autofill = True
         self.broker.bid = 1.70
-        self.broker.ask = 2.55
+        self.broker.ask = 2.00
         self.paper.append(paper(entry_bid=1.80))
         self.engine.tick(ct(self.day, 10, 0))
         buy = self.broker.placed[0][0][0]
-        self.assertEqual(buy["limit_price"], "2.00")
+        self.assertEqual(buy["limit_price"], "2.05")
         self.paper.clear()
         self.closes["t1"] = type("C", (), {"exit_bid": 2.40, "reason": "TIME_STOP"})()
         self.engine.tick(ct(self.day, 10, 5))
@@ -251,13 +252,13 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(rows[0]["yahoo_bid"], 1.80)
         self.assertEqual(rows[0]["yahoo_ask"], 2.0)
         self.assertEqual(rows[0]["webull_bid"], 1.70)
-        self.assertEqual(rows[0]["webull_ask"], 2.55)
+        self.assertEqual(rows[0]["webull_ask"], 2.00)
         self.assertEqual(rows[0]["quote_time"], "2026-12-02T16:00:00Z")
         self.assertEqual(rows[1]["side"], "exit")
         self.assertEqual(rows[1]["yahoo_bid"], 2.40)
         self.assertIsNone(rows[1]["yahoo_ask"])
         self.assertEqual(rows[1]["webull_bid"], 1.70)
-        self.assertEqual(rows[1]["webull_ask"], 2.55)
+        self.assertEqual(rows[1]["webull_ask"], 2.00)
 
     def test_entry_is_a_plain_limit_and_the_stop_follows_the_fill(self):
         self.engine.boot(ct(self.day, 9, 0))
@@ -268,7 +269,7 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(len(buy), 1)
         self.assertEqual(buy[0]["combo_type"], "NORMAL")
         self.assertEqual(buy[0]["order_type"], "LIMIT")
-        self.assertEqual(buy[0]["limit_price"], "2.00")
+        self.assertEqual(buy[0]["limit_price"], "2.05")
         self.assertEqual(buy[0]["time_in_force"], "DAY")
         self.assertEqual(buy[0]["quantity"], "1")
         self.assertNotIn("MASTER", [order.get("combo_type") for call in self.broker.placed for order in call[0]])
@@ -345,14 +346,22 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(self.store.intent("t1")["state"], "miss")
         self.assertEqual(self.store.intent("t1")["miss_reason"], "expiry-day")
 
-    def test_unfilled_entry_is_a_miss_at_60s(self):
+    def test_unfilled_entry_is_a_miss_at_90s(self):
         self.engine.boot(ct(self.day, 9, 0))
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
         self.engine.tick(ct(self.day, 10, 1))
+        self.assertEqual(self.store.intent("t1")["state"], "working")
+        self.assertFalse(self.broker.cancelled)
+        self.engine.tick(ct(self.day, 10, 1, 30))
         self.assertEqual(self.store.intent("t1")["state"], "miss")
-        self.assertEqual(self.store.intent("t1")["miss_reason"], "unfilled_60s")
+        self.assertEqual(self.store.intent("t1")["miss_reason"], "unfilled_90s")
         self.assertTrue(self.broker.cancelled)
+        stored = self.store.conn.execute(
+            "SELECT status, response_json FROM live_orders WHERE intent = 'entry'"
+        ).fetchone()
+        self.assertEqual(stored["status"], "CANCELLED")
+        self.assertIn("CANCELLED", stored["response_json"])
 
     def test_skips(self):
         self.engine.boot(ct(self.day, 9, 0))
@@ -484,7 +493,13 @@ class EngineCase(unittest.TestCase):
         self.engine.tick(ct(self.day, 10, 0))
         self.assertEqual(self.store.intent("t1")["miss_reason"], "daily_stop")
         self.assertTrue(any("blocks new entries" in msg for msg in self.alerts()))
-        self.assertTrue(any(line.endswith("MISSED: SPY 2026-12-18 CALL 500 daily stop") for line in self.engine.notify.sent))
+        self.assertTrue(any(
+            line.endswith(
+                "MISSED: SPY 2026-12-18 CALL 500 daily stop "
+                "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 0s"
+            )
+            for line in self.engine.notify.sent
+        ))
         self.assertFalse(any(line.startswith("[WEBULL SANDBOX] ORDER:") for line in self.engine.notify.sent))
         self.store.add_realized("older", "2026-12-01", -600.0, -1.0)
         self.engine.tick(ct(self.day, 10, 1))
@@ -562,7 +577,7 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(self.store.intent("t-fit")["state"], "working")
         buys = [call for call in self.broker.placed if call[0][0]["side"] == "BUY"]
         self.assertEqual(len(buys), 1)
-        self.assertEqual(buys[0][0][0]["limit_price"], "2.00")
+        self.assertEqual(buys[0][0][0]["limit_price"], "2.05")
 
     def test_review_at_8500_pages_and_the_loss_cap_disables(self):
         self.engine.boot(ct(self.day, 9, 0))
@@ -665,8 +680,12 @@ class EngineCase(unittest.TestCase):
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
         sent = self.engine.notify.sent
-        self.assertIn("[WEBULL SANDBOX] ORDER: SPY 2026-12-18 CALL 500 limit 2.00 score 85", sent)
-        self.assertIn("[WEBULL SANDBOX] FILLED: SPY 2026-12-18 CALL 500 fill 2.00 in 0s", sent)
+        self.assertIn(
+            "[WEBULL SANDBOX] ORDER: SPY 2026-12-18 CALL 500 limit 2.05 score 85 "
+            "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 0s",
+            sent,
+        )
+        self.assertIn("[WEBULL SANDBOX] FILLED: SPY 2026-12-18 CALL 500 fill 2.05 in 0s", sent)
         self.assertIn(
             "[WEBULL SANDBOX] STOP SET: SPY 2026-12-18 CALL 500 STOP_LOSS_LIMIT stop 1.60 limit 1.47",
             sent,
@@ -721,7 +740,7 @@ class EngineCase(unittest.TestCase):
         self.paper.append(paper(trade_id="today", expiration=self.day.isoformat()))
         self.engine.tick(ct(self.day, 10, 0))
         text = "\n".join(self.engine.notify.sent)
-        self.assertIn("MISSED: SPY 2026-12-18 CALL 500 score", text)
+        self.assertIn("MISSED: SPY 2026-12-18 CALL 500 score below 80", text)
         self.assertIn("MISSED: SPY 2026-12-18 CALL 500 premium", text)
         self.assertIn("MISSED: SPY 2026-12-02 CALL 500 expiry-day", text)
         self.paper = [paper()]
@@ -731,18 +750,35 @@ class EngineCase(unittest.TestCase):
         self.engine.tick(ct(self.day, 13, 46))
         self.assertEqual(
             [line for line in self.engine.notify.sent if "after 13:45" in line],
-            ["[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 after 13:45"],
+            ["[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 after 13:45 "
+             "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 13500s"],
         )
 
-    def test_unfilled_60s_line(self):
+    def test_unfilled_90s_line(self):
         self.engine.boot(ct(self.day, 9, 0))
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
-        self.engine.tick(ct(self.day, 10, 1))
+        self.engine.tick(ct(self.day, 10, 1, 30))
         self.assertIn(
-            "[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 unfilled 60 s",
+            "[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 unfilled 90 s "
+            "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 90s",
             self.engine.notify.sent,
         )
+
+    def test_price_gap_does_not_send(self):
+        self.assertEqual(entry_limit_price(2.65, 2.70), ("2.75", None))
+        self.assertEqual(entry_limit_price(2.65, 2.78), ("2.78", None))
+        self.assertEqual(entry_limit_price(2.65, 2.79), (None, "price_gap"))
+        self.assertEqual(entry_limit_price(1.58, 1.57), ("1.63", None))
+        self.assertEqual(entry_limit_price(2.00, None), (None, "price_gap"))
+        self.engine.boot(ct(self.day, 9, 0))
+        self.broker.ask = 2.20
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        self.assertEqual(self.broker.placed, [])
+        self.assertEqual(self.store.intent("t1")["miss_reason"], "price_gap")
+        self.assertIn("price_gap", "\n".join(self.engine.notify.sent))
+        self.assertIn("yahoo", "\n".join(self.engine.notify.sent))
 
     def test_executor_does_not_import_the_paper_bot_or_sdk(self):
         paper_banned = BANNED - {"webull"}

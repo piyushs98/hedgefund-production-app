@@ -174,6 +174,11 @@ class SdkBroker:
         self.account_id = ""
 
     def connect(self) -> None:
+        self.connect_market_data()
+        self.account_id = self._select_account()
+
+    def connect_market_data(self) -> None:
+        """Open the data client. Does not list accounts and does not select one."""
         from webull.core.client import ApiClient
         from webull.data.data_client import DataClient
         from webull.trade.trade_client import TradeClient
@@ -187,7 +192,6 @@ class SdkBroker:
         self._api = api
         self._trade = TradeClient(api)
         self._data = DataClient(api)
-        self.account_id = self._select_account()
 
     def _call(self, fn):
         try:
@@ -337,8 +341,29 @@ class SdkBroker:
             "bid": _num(raw.get("bid")),
             "ask": _num(raw.get("ask")),
             "quote_time": raw.get("quote_time") or raw.get("quoteTime"),
+            "delay_minutes": _delay_minutes(raw),
             "status": _status(response),
         }
+
+
+def _delay_minutes(raw: dict):
+    """Scalar delay from a snapshot, including one nested object."""
+    keys = ("delay_minutes", "delayMinutes", "delay_minute")
+
+    def walk(node):
+        if not isinstance(node, dict):
+            return None
+        for key in keys:
+            if key in node and not isinstance(node[key], (dict, list)):
+                return node[key]
+        for value in node.values():
+            if isinstance(value, dict):
+                found = walk(value)
+                if found is not None:
+                    return found
+        return None
+
+    return walk(raw)
 
 
 def _num(value):

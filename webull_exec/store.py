@@ -179,19 +179,51 @@ class Store:
         )
         self.conn.commit()
 
-    def mark_order(self, client_order_id: str, status: str, *, fill_price: str | None = None, cancelled: bool = False, filled: bool = False) -> None:
+    def mark_order(
+        self,
+        client_order_id: str,
+        status: str,
+        *,
+        fill_price: str | None = None,
+        cancelled: bool = False,
+        filled: bool = False,
+        response: dict | None = None,
+    ) -> None:
         now = _now()
-        self.conn.execute(
-            """
-            UPDATE live_orders
-            SET status = ?,
-                fill_price = COALESCE(?, fill_price),
-                cancelled_at = CASE WHEN ? THEN ? ELSE cancelled_at END,
-                filled_at = CASE WHEN ? THEN ? ELSE filled_at END
-            WHERE client_order_id = ?
-            """,
-            (status, fill_price, 1 if cancelled else 0, now, 1 if filled else 0, now, client_order_id),
-        )
+        if response is None:
+            self.conn.execute(
+                """
+                UPDATE live_orders
+                SET status = ?,
+                    fill_price = COALESCE(?, fill_price),
+                    cancelled_at = CASE WHEN ? THEN ? ELSE cancelled_at END,
+                    filled_at = CASE WHEN ? THEN ? ELSE filled_at END
+                WHERE client_order_id = ?
+                """,
+                (status, fill_price, 1 if cancelled else 0, now, 1 if filled else 0, now, client_order_id),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE live_orders
+                SET status = ?,
+                    fill_price = COALESCE(?, fill_price),
+                    cancelled_at = CASE WHEN ? THEN ? ELSE cancelled_at END,
+                    filled_at = CASE WHEN ? THEN ? ELSE filled_at END,
+                    response_json = ?
+                WHERE client_order_id = ?
+                """,
+                (
+                    status,
+                    fill_price,
+                    1 if cancelled else 0,
+                    now,
+                    1 if filled else 0,
+                    now,
+                    json.dumps(response, default=str),
+                    client_order_id,
+                ),
+            )
         self.conn.commit()
 
     def upsert_intent(self, row: dict) -> None:

@@ -1073,9 +1073,66 @@ def restore_db(src: str, dest: str) -> None:
     _sqlite_backup(src, dest)
 
 
+def _dated_bot_log(root: str, day: date) -> str:
+    return os.path.join(root, "logs", f"bot-{day.isoformat()}.log")
+
+
+def _log_mentions(path: str, needle: str) -> bool:
+    """True when the session date appears in the tail of a long-lived bot log."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as handle:
+            handle.seek(max(0, size - 2_000_000))
+            chunk = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return needle in chunk
+
+
+def _earlier_bot_log(root: str, day: date) -> str | None:
+    """Latest bot-YYYY-MM-DD.log on or before the session that contains that date.
+
+    launchd opens the log on the day the process starts and keeps that
+    file across later sessions. The session-dated name is then missing.
+    """
+    folder = os.path.join(root, "logs")
+    if not os.path.isdir(folder):
+        return None
+    found = []
+    for name in os.listdir(folder):
+        if not (name.startswith("bot-") and name.endswith(".log")):
+            continue
+        stamp = name[len("bot-"):-len(".log")]
+        try:
+            logged = date.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if logged > day:
+            continue
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            found.append((logged, path))
+    found.sort()
+    needle = day.isoformat()
+    for _logged, path in reversed(found):
+        if _log_mentions(path, needle):
+            return path
+    if found:
+        return found[-1][1]
+    return None
+
+
+def resolve_bot_log(root: str, day: date) -> str:
+    """Session-dated log when it exists, otherwise the file the process is writing."""
+    dated = _dated_bot_log(root, day)
+    if os.path.isfile(dated):
+        return dated
+    return _earlier_bot_log(root, day) or dated
+
+
 def _bot_log(day: date) -> str:
     root = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(root, "logs", f"bot-{day.isoformat()}.log")
+    return resolve_bot_log(root, day)
 
 
 def _sources(day: date) -> list[tuple[str, str]]:
@@ -1085,11 +1142,12 @@ def _sources(day: date) -> list[tuple[str, str]]:
     webull = os.environ.get("WEBULL_EXEC_DB", "").strip()
     if not webull:
         webull = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "webull_exec.db")
+    log_path = _bot_log(day)
     return [
         ("hedge_fund.db", hedge),
         ("news_room.db", news),
         ("webull_exec.db", webull),
-        (f"bot-{day.isoformat()}.log", _bot_log(day)),
+        (os.path.basename(log_path), log_path),
     ]
 
 
@@ -1187,7 +1245,7 @@ def backup_clause(day, *, backup_dir: str | None = None, sources=None, log_path:
             pool.shutdown(wait=False, cancel_futures=True)
         return "backup ok"
     except Exception as exc:
-        print(f"[Shadow] backup failed: {type(exc).__name__}")
+        print(f"[Shadow] backup failed: {type(exc).__name__}: {exc}")
         if notify:
             _notify_backup_failure(session)
         return "backup FAILED"

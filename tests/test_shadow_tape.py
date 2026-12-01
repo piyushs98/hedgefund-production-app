@@ -200,6 +200,41 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(text, "backup ok")
         self.assertNotIn("|", text)
 
+    def test_a_missing_session_log_uses_the_earlier_file_that_holds_the_day(self):
+        root = os.path.join(self.tmp.name, "app")
+        os.makedirs(os.path.join(root, "logs"))
+        earlier = os.path.join(root, "logs", "bot-2026-11-29.log")
+        with open(earlier, "w", encoding="utf-8") as handle:
+            handle.write("noise\nSESSION_FINAL|v91c6693|2026-11-30|CLEAN yes\n")
+        later = os.path.join(root, "logs", "bot-2026-12-02.log")
+        with open(later, "w", encoding="utf-8") as handle:
+            handle.write("2026-11-30 should not win\n")
+        day = date(2026, 11, 30)
+        self.assertEqual(shadow_tape.resolve_bot_log(root, day), earlier)
+        dated = os.path.join(root, "logs", "bot-2026-11-30.log")
+        with open(dated, "w", encoding="utf-8") as handle:
+            handle.write("this session's own file\n")
+        self.assertEqual(shadow_tape.resolve_bot_log(root, day), dated)
+        os.remove(dated)
+        hedge = self._db("hedge_fund.db", 2)
+        folder = os.path.join(self.tmp.name, "backups")
+        self.assertTrue(shadow_tape.run_backup(
+            day,
+            backup_dir=folder,
+            sources=[
+                ("hedge_fund.db", hedge),
+                (os.path.basename(earlier), earlier),
+            ],
+        ))
+        copied = os.path.join(folder, day.isoformat(), "bot-2026-11-29.log")
+        with open(copied, encoding="utf-8") as handle:
+            self.assertIn("2026-11-30", handle.read())
+        empty = os.path.join(self.tmp.name, "empty-app")
+        os.makedirs(os.path.join(empty, "logs"))
+        missing = shadow_tape.resolve_bot_log(empty, day)
+        self.assertTrue(missing.endswith("bot-2026-11-30.log"))
+        self.assertFalse(os.path.isfile(missing))
+
     def test_retention_keeps_thirty_calendar_days_including_the_session(self):
         day = date(2026, 11, 26)
         folder = os.path.join(self.tmp.name, "backups")

@@ -23,6 +23,7 @@ class PaperOpen:
     quantity: int
     entry_mid: float | None
     entry_bid: float | None = None
+    quoted_at: str | None = None
 
 
 @dataclass
@@ -86,6 +87,7 @@ def opens(path: Path | None = None) -> list[PaperOpen]:
         entry_bid = _f(row.get("bid"))
         if entry_bid is None:
             entry_bid = _f(row.get("last_bid"))
+        quoted_at = row.get("entry_timestamp") or row.get("entry_time")
         out.append(
             PaperOpen(
                 trade_id=str(row["trade_id"]),
@@ -99,6 +101,7 @@ def opens(path: Path | None = None) -> list[PaperOpen]:
                 quantity=qty_i,
                 entry_mid=_f(row.get("entry_mid")),
                 entry_bid=entry_bid,
+                quoted_at=None if quoted_at in (None, "") else str(quoted_at),
             )
         )
     return out

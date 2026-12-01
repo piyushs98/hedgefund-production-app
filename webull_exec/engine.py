@@ -21,6 +21,7 @@ from webull_exec.limits import (
     daily_loss_limit,
     equity_line,
     floor_level,
+    entry_limit_price,
     money,
     other_stop_type,
     review_level,
@@ -60,10 +61,12 @@ def _same(pos: dict, intent: dict) -> bool:
 
 _MISS_TEXT = {
     "unfilled_60s": "unfilled 60 s",
+    "unfilled_90s": "unfilled 90 s",
     "after_1345": "after 13:45",
     "daily_stop": "daily stop",
     "paper_close": "paper close",
     "stop_hit": "stop hit",
+    "score": "score below 80",
 }
 
 
@@ -114,6 +117,59 @@ def _signed_r(value) -> str:
     if value is None:
         return "n/a"
     return f"{float(value):+.2f}"
+
+
+def _parse_stamp(stamp) -> datetime | None:
+    if stamp is None or stamp == "":
+        return None
+    if isinstance(stamp, datetime):
+        return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+    if isinstance(stamp, (int, float)):
+        number = float(stamp)
+        if number > 10_000_000_000:
+            number = number / 1000.0
+        return datetime.fromtimestamp(number, tz=timezone.utc)
+    raw = str(stamp).strip()
+    if raw.isdigit():
+        return _parse_stamp(float(raw))
+    raw = raw.replace("Z", "+00:00")
+    if raw.endswith("+0000"):
+        raw = raw[:-5] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _age_text(now: datetime, stamp) -> str:
+    parsed = _parse_stamp(stamp)
+    if parsed is None:
+        return "n/a"
+    current = now if now.tzinfo is not None else now_ct(now)
+    seconds = (current - parsed).total_seconds()
+    if seconds < 0:
+        seconds = 0
+    return f"{int(round(seconds))}s"
+
+
+def _px(value) -> str:
+    try:
+        if value is None or value == "":
+            return "n/a"
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def _quote_clause(now: datetime, yahoo_bid, yahoo_ask, yahoo_at, snap: dict | None) -> str:
+    snap = snap or {}
+    return (
+        f"yahoo {_px(yahoo_bid)}/{_px(yahoo_ask)} age {_age_text(now, yahoo_at)} "
+        f"webull {_px(snap.get('bid'))}/{_px(snap.get('ask'))} age {_age_text(now, snap.get('quote_time'))}"
+    )
 
 
 def _describe(positions: list[dict], orders: list[dict]) -> str:
@@ -207,18 +263,18 @@ class Engine:
         blocked = entry_block(now)
         if blocked:
             if blocked == "after_1345":
-                self._miss_unseen("after_1345")
+                self._miss_unseen("after_1345", now)
             return
         day = now_ct(now).date().isoformat()
         r_today = self.store.daily_r(day)
         if r_today <= DAILY_STOP_R:
             self.notify.critical(f"daily-stop-{day}", f"daily R {r_today:.3f} blocks new entries")
-            self._miss_unseen("daily_stop")
+            self._miss_unseen("daily_stop", now)
             return
         loss = self.store.daily_pnl(day)
         if loss <= daily_loss_limit():
             self.notify.critical(f"daily-stop-{day}", f"daily loss {loss:.2f} blocks new entries")
-            self._miss_unseen("daily_stop")
+            self._miss_unseen("daily_stop", now)
             return
         open_n = len(self.store.open_intents())
         for paper in self.paper_opens():
@@ -226,7 +282,7 @@ class Engine:
                 continue
             reason = self._skip_reason(paper, open_n, day)
             if reason:
-                self._miss(paper, reason)
+                self._miss(paper, reason, now)
                 continue
             self._submit_entry(paper, now)
             open_n += 1
@@ -263,7 +319,7 @@ class Engine:
                 continue
         return total
 
-    def _miss(self, paper, reason: str) -> None:
+    def _miss(self, paper, reason: str, now: datetime | None = None, snap: dict | None = None) -> None:
         self.store.upsert_intent(
             {
                 "trade_id": paper.trade_id,
@@ -281,16 +337,31 @@ class Engine:
             }
         )
         print(f"[webull] miss {paper.ticker} {paper.trade_id} {reason}")
-        self._note_miss(paper, reason)
+        self._note_miss(paper, reason, now, snap)
 
-    def _miss_unseen(self, reason: str) -> None:
+    def _miss_unseen(self, reason: str, now: datetime | None = None) -> None:
         for paper in self.paper_opens():
             if paper.trade_id in self.baseline or paper.trade_id in self.store.known_ids():
                 continue
-            self._miss(paper, reason)
+            self._miss(paper, reason, now)
 
-    def _note_miss(self, obj, reason: str) -> None:
-        self.notify.note(f"MISSED: {_contract(obj)} {_MISS_TEXT.get(reason, reason)}")
+    def _note_miss(self, obj, reason: str, now: datetime | None = None, snap: dict | None = None) -> None:
+        moment = now or now_ct()
+        if snap is None:
+            snap = self._option_quote(obj)
+        bid, ask, quoted_at = self._yahoo_parts(obj)
+        clause = _quote_clause(moment, bid, ask, quoted_at, snap)
+        self.notify.note(f"MISSED: {_contract(obj)} {_MISS_TEXT.get(reason, reason)} {clause}")
+
+    def _yahoo_parts(self, obj):
+        trade_id = obj.trade_id if hasattr(obj, "trade_id") else (obj.get("trade_id") if isinstance(obj, dict) else None)
+        if trade_id:
+            for paper in self.paper_opens():
+                if paper.trade_id == trade_id:
+                    return paper.entry_bid, paper.entry_ask, getattr(paper, "quoted_at", None)
+        if isinstance(obj, dict):
+            return obj.get("entry_bid"), obj.get("entry_ask"), obj.get("quoted_at")
+        return getattr(obj, "entry_bid", None), getattr(obj, "entry_ask", None), getattr(obj, "quoted_at", None)
 
     def _note_filled(self, row: dict, price, now: datetime) -> None:
         elapsed = _elapsed(now, row.get("submitted_at"))
@@ -319,6 +390,18 @@ class Engine:
         return True
 
     def _submit_entry(self, paper, now: datetime) -> None:
+        snap = self._option_quote(paper)
+        self._save_quote(
+            paper.trade_id,
+            "entry",
+            getattr(paper, "entry_bid", None),
+            paper.entry_ask,
+            snap,
+        )
+        limit, gap = entry_limit_price(paper.entry_ask, snap.get("ask"))
+        if gap:
+            self._miss(paper, gap, now, snap)
+            return
         day = now_ct(now).date().strftime("%Y%m%d")
         buy_id = self.store.next_id(day, "b")
         plain = entry_limit(
@@ -327,14 +410,7 @@ class Engine:
             strike=paper.strike,
             expiration=paper.expiration,
             option_type=paper.option_type,
-            entry_ask=paper.entry_ask,
-        )
-        self._save_quote(
-            paper.trade_id,
-            "entry",
-            getattr(paper, "entry_bid", None),
-            paper.entry_ask,
-            self._option_quote(paper),
+            entry_ask=float(limit),
         )
         row = self._row(paper, now)
         row["entry_client_order_id"] = buy_id
@@ -346,14 +422,16 @@ class Engine:
         result = self.broker.place(plain, None)
         self.store.remember_order(buy_id, paper.trade_id, "entry", plain[0], result, "ack" if result.get("ok") else "rejected")
         if result.get("ok"):
+            bid, ask, quoted_at = self._yahoo_parts(paper)
             self.notify.note(
-                f"ORDER: {_contract(paper)} limit {money(float(paper.entry_ask))} score {_score(paper.entry_score)}"
+                f"ORDER: {_contract(paper)} limit {limit} score {_score(paper.entry_score)} "
+                f"{_quote_clause(now, bid, ask, quoted_at, snap)}"
             )
             return
         row["state"] = "rejected"
         row["miss_reason"] = "rejected"
         self.store.upsert_intent(row)
-        self._note_miss(paper, "rejected")
+        self._note_miss(paper, "rejected", now, snap)
 
     def _pending(self, client_order_id: str, trade_id: str, intent: str, request: dict) -> None:
         """Insert the id before the HTTP call so a crash cannot mint a second one."""
@@ -412,18 +490,31 @@ class Engine:
         age = _elapsed(now, row.get("submitted_at")) or 0
         gone = row["trade_id"] not in live_ids and row["trade_id"] not in self.baseline
         if age >= ENTRY_WAIT_S or gone:
-            self.broker.cancel(row["entry_client_order_id"])
+            self._cancel(row["entry_client_order_id"])
             if row.get("combo") and row.get("stop_client_order_id"):
-                self.broker.cancel(row["stop_client_order_id"])
-            self.store.mark_order(row["entry_client_order_id"], "CANCELLED", cancelled=True)
+                self._cancel(row["stop_client_order_id"])
             row["state"] = "miss"
-            row["miss_reason"] = "unfilled_60s" if not gone else "paper_gone"
+            row["miss_reason"] = "unfilled_90s" if not gone else "paper_gone"
             self.store.upsert_intent(row)
             print(f"[webull] miss {row['ticker']} {row['trade_id']} {row['miss_reason']}")
-            self._note_miss(row, row["miss_reason"])
+            self._note_miss(row, row["miss_reason"], now)
+
+    def _cancel(self, client_order_id: str | None) -> None:
+        """Cancel, then store the order status read at that moment."""
+        if not client_order_id:
+            return
+        self.broker.cancel(client_order_id)
+        try:
+            detail = self.broker.order_status(client_order_id) or {}
+        except Exception:
+            detail = {}
+        if not isinstance(detail, dict):
+            detail = {}
+        state = str(detail.get("status") or "").strip().upper() or "UNKNOWN"
+        self.store.mark_order(client_order_id, state, cancelled=True, response=detail)
 
     def _on_partial(self, row: dict, status: dict, now: datetime) -> None:
-        self.broker.cancel(row["entry_client_order_id"])
+        self._cancel(row["entry_client_order_id"])
         filled_qty = float(status.get("filled_qty") or 0)
         if filled_qty >= 1:
             row["state"] = "protected" if row.get("combo") else "filled_unprotected"
@@ -550,8 +641,7 @@ class Engine:
         if why in ("paper_close", "flatten"):
             row["miss_reason"] = why
         if row.get("stop_client_order_id"):
-            self.broker.cancel(row["stop_client_order_id"])
-            self.store.mark_order(row["stop_client_order_id"], "CANCELLED", cancelled=True)
+            self._cancel(row["stop_client_order_id"])
         close = self.paper_close(row["trade_id"])
         yahoo_bid = None if close is None else close.exit_bid
         snap = self._option_quote(row)
@@ -605,8 +695,7 @@ class Engine:
         age_order = _elapsed(now, row.get("exit_order_at")) or 0
         age_exit = _elapsed(now, row.get("exit_started_at")) or 0
         if not row.get("repriced") and age_order >= EXIT_REPRICE_S and row.get("exit_client_order_id"):
-            self.broker.cancel(row["exit_client_order_id"])
-            self.store.mark_order(row["exit_client_order_id"], "CANCELLED", cancelled=True)
+            self._cancel(row["exit_client_order_id"])
             snap = self._option_quote(row)
             self._save_quote(row["trade_id"], "exit", row.get("paper_exit_bid"), None, snap)
             fresh = snap.get("bid")
