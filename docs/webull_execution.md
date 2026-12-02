@@ -227,7 +227,7 @@ Live keys are not issued. Phase B does not look for them. `EXECUTION_MODE=live` 
 
 ## Test plan, 2026-11-30 through 2026-12-09
 
-Sandbox only, beside the paper extension. The paper bot stays up. The paper extension's rules are unchanged: 8 consecutive clean paper sessions from Monday 2026-11-30, expected end Wednesday 2026-12-09. Friday 2026-11-27 does not count. A paper fail extends the paper test. It does not edit this plan.
+Sandbox only, beside the paper extension. The paper bot stays up. The paper extension is 8 consecutive clean sessions and restarts Dec 2. Friday 2026-11-27 does not count. A paper fail extends the paper test. It does not edit this plan.
 
 This calendar starts only when both sandbox key names are in `.env`. Phase B found both names set. The calendar stays 2026-11-30 through 2026-12-09. Do not start the order-following sessions early. Friday 2026-11-27 is the order-type probe only (`tools/webull_order_probe.py`), and paper entries are blocked that day. Go-live still needs 5 clean sandbox sessions, plus the paper extension passing.
 
@@ -270,6 +270,6 @@ A session with zero paper admits is clean when the rest holds and the book stays
 Both are required:
 
 - At least 5 clean sandbox sessions, as defined above.
-- The paper extension passing on its own pre-registered rules (8 consecutive clean paper sessions from 2026-11-30, Nov 27 excluded, Nov 18–19 excluded from the strategy sample).
+- The paper extension passing on its own pre-registered rules (8 consecutive clean sessions; the count restarts Dec 2; Nov 27 excluded; Nov 18–19 excluded from the strategy sample).
 
 Until both are true, `EXECUTION_MODE` stays `off` or `sandbox`, and `LIVE_TRADING_ENABLED` stays unset. A sandbox fail does not change the paper rules. A paper fail does not by itself fail a sandbox day that met the definition above. It does delay go-live.

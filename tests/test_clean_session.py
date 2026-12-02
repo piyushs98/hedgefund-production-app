@@ -4,7 +4,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,40 @@ DAY = datetime(2026, 11, 16, 12, 0, tzinfo=CT).date()
 
 def _at(hour: int, minute: int) -> datetime:
     return datetime(2026, 11, 16, hour, minute, tzinfo=CT)
+
+
+def _on(day: date, hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=CT)
+
+
+def _exits(day: date) -> None:
+    minute = 8 * 60 + 30
+    end = 14 * 60 + 55
+    while minute <= end:
+        reliability.note_exit_pass(_on(day, minute // 60, minute % 60))
+        minute += 5
+
+
+# Start clocks from the scan ids in the bot logs. Nov 19 has none.
+_NOV30_STARTS = (
+    (8, 45, 21), (9, 17, 23), (9, 49, 25), (10, 21, 29), (10, 53, 49),
+    (11, 26, 9), (11, 58, 25), (12, 30, 34), (13, 2, 54), (13, 35, 8),
+    (14, 7, 17), (14, 39, 29),
+)
+_DEC1_STARTS = (
+    (8, 45, 16), (9, 17, 17), (9, 49, 34), (10, 22, 0), (10, 54, 24),
+    (11, 30, 55), (12, 3, 53), (12, 38, 12), (13, 12, 4), (13, 45, 50),
+    (14, 18, 26), (14, 55, 28),
+)
+_NOV18_STARTS = (
+    (8, 45, 35), (9, 17, 35), (9, 49, 42), (10, 22, 10), (10, 54, 9),
+)
+# Completion clocks stored for Dec 1. The 12th is 14:57:21.
+_DEC1_COMPLETIONS = (
+    (8, 47, 7), (9, 19, 13), (9, 51, 29), (10, 23, 54), (10, 56, 19),
+    (11, 32, 50), (12, 6, 41), (12, 40, 51), (13, 14, 22), (13, 47, 45),
+    (14, 20, 36), (14, 57, 21),
+)
 
 
 def _mark_day(*, scans: int = 12, zero_fetch: int = 0, skip_exits=(), skip_slots=(), extra=()) -> None:
@@ -245,3 +279,45 @@ class CleanSessionTests(unittest.TestCase):
         self.assertEqual([row[0] for row in rows], ["final"])
         self.assertIn("|CLEAN yes", rows[0][1])
         self.assertTrue(rows[0][1].startswith("SESSION_FINAL|"))
+
+    def test_recorded_nov_30_and_dec_1_starts_pass_the_new_clause(self):
+        nov30 = date(2026, 11, 30)
+        dec1 = date(2026, 12, 1)
+        self.assertEqual(
+            reliability.scan_clause_v2([_on(nov30, *item) for item in _NOV30_STARTS], nov30),
+            [],
+        )
+        self.assertEqual(
+            reliability.scan_clause_v2([_on(dec1, *item) for item in _DEC1_STARTS], dec1),
+            [],
+        )
+
+    def test_november_18_and_19_fail_the_new_clause(self):
+        nov18 = date(2026, 11, 18)
+        reasons = reliability.scan_clause_v2(
+            [_on(nov18, *item) for item in _NOV18_STARTS], nov18
+        )
+        self.assertIn("gap 200.8 min 10:54-14:15", reasons)
+        self.assertIn("no scan after 14:00", reasons)
+        self.assertEqual(
+            reliability.scan_clause_v2([], date(2026, 11, 19)),
+            ["first scan missing", "no scan after 14:00"],
+        )
+
+    def test_december_1_is_not_rescored(self):
+        day = date(2026, 12, 1)
+        for hour, minute, second in _DEC1_COMPLETIONS:
+            reliability.note_completed_scan(_on(day, hour, minute, second), 10, 10)
+        _exits(day)
+        reliability.seal_ledger()
+        self.assertEqual(reliability.clean_field(day), "CLEAN no scans 11/12")
+
+    def test_december_2_accepts_the_december_1_start_clocks(self):
+        day = date(2026, 12, 2)
+        for hour, minute, second in _DEC1_STARTS:
+            start = _on(day, hour, minute, second)
+            reliability.note_scan_started(start)
+            reliability.note_completed_scan(start + timedelta(minutes=2), 10, 10)
+        _exits(day)
+        reliability.seal_ledger()
+        self.assertEqual(reliability.clean_field(day), "CLEAN yes")

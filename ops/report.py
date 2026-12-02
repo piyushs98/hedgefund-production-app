@@ -198,6 +198,16 @@ def render_report(paths=None) -> str:
         add("SHADOW POST-EXIT  (logged only; not a live rule)")
         add(f"  SHADOW tape: unavailable ({type(tape_err).__name__})")
     add("")
+    try:
+        import shadow_tape
+        for line in shadow_tape.latest_quote_delay_lines(
+            paths.news_db, paths.logs_dir
+        ):
+            add(line)
+    except Exception as delay_err:
+        add("SHADOW QUOTE DELAY  (logged only; not a live rule)")
+        add(f"  SHADOW quote delay: unavailable ({type(delay_err).__name__})")
+    add("")
 
     add("CARRIED VS SAME-DAY  (fill P&L and mean R)")
     add("  Same-day means the Chicago entry date is the Chicago close date.")

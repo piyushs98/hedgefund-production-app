@@ -143,6 +143,17 @@ def _write(now, day: date) -> None:
     print(f"[reconcile] {final}")
     _post(final, incomplete)
     _alarm_if_news_on(line)
+    _print_quote_delay(day)
+
+
+def _print_quote_delay(day: date) -> None:
+    """Evening shadow lines. They are not part of SESSION_FINAL."""
+    try:
+        import shadow_tape
+        for line in shadow_tape.quote_delay_lines(day):
+            print("[shadow] " + line)
+    except Exception as exc:
+        print(f"[shadow] quote delay failed: {type(exc).__name__}")
 
 
 def _alarm_if_news_on(line: str) -> None:

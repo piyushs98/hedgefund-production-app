@@ -415,6 +415,90 @@ class PostExitTests(_TapeDb):
         self.assertAlmostEqual(again["min_mid"], 1.50)
         self.assertAlmostEqual(again["max_mid"], 2.50)
 
+    def test_a_pass_outside_the_old_window_still_fills_bid_15(self):
+        calls = []
+
+        def fetch(*_args):
+            calls.append(True)
+            return {"bid": 2.20, "ask": 2.40, "mid": 2.30}
+
+        trade = {
+            "ticker": "AAPL",
+            "direction": "CALL",
+            "strike": 100,
+            "expiration": "2026-11-20",
+            "trade_id": "late",
+        }
+        self._pass(
+            10, 0,
+            closed=[{"ticker": "AAPL", "reason": "TIME_STOP"}],
+            open_before=[trade],
+            fetch=fetch,
+        )
+        self._pass(10, 21, fetch=fetch)
+        self.assertEqual(calls, [True])
+        row = _rows(self.db, "SELECT bid_15, bid_30, mid_15 FROM shadow_post_exit")[0]
+        self.assertAlmostEqual(row["bid_15"], 2.20)
+        self.assertAlmostEqual(row["mid_15"], 2.30)
+        self.assertIsNone(row["bid_30"])
+        self._pass(10, 36, fetch=fetch)
+        row = _rows(self.db, "SELECT bid_30 FROM shadow_post_exit")[0]
+        self.assertAlmostEqual(row["bid_30"], 2.20)
+
+    def test_a_target_at_the_close_is_left_null(self):
+        calls = []
+
+        def fetch(*_args):
+            calls.append(True)
+            return {"bid": 1.0, "ask": 1.2, "mid": 1.1}
+
+        trade = {
+            "ticker": "QQQ",
+            "direction": "CALL",
+            "strike": 670,
+            "expiration": "2026-12-04",
+            "trade_id": "flat",
+        }
+        self._pass(
+            14, 46,
+            closed=[{"ticker": "QQQ", "reason": "EOD_FLATTEN"}],
+            open_before=[trade],
+            fetch=fetch,
+        )
+        self._pass(14, 58, fetch=fetch)
+        self.assertEqual(calls, [])
+        row = _rows(self.db, "SELECT bid_15, bid_30 FROM shadow_post_exit")[0]
+        self.assertIsNone(row["bid_15"])
+        self.assertIsNone(row["bid_30"])
+
+    def test_a_pass_before_the_close_fills_a_missed_checkpoint(self):
+        calls = []
+
+        def fetch(*_args):
+            calls.append(True)
+            return {"bid": 4.10, "ask": 4.30, "mid": 4.20}
+
+        trade = {
+            "ticker": "META",
+            "direction": "CALL",
+            "strike": 665,
+            "expiration": "2026-12-04",
+            "trade_id": "meta",
+        }
+        self._pass(
+            14, 40,
+            closed=[{"ticker": "META", "reason": "TIME_STOP"}],
+            open_before=[trade],
+            fetch=fetch,
+        )
+        self._pass(14, 56, fetch=fetch)
+        self.assertEqual(len(calls), 1)
+        row = _rows(self.db, "SELECT bid_15, bid_30 FROM shadow_post_exit")[0]
+        self.assertAlmostEqual(row["bid_15"], 4.10)
+        self.assertIsNone(row["bid_30"])
+        self._pass(15, 0, fetch=fetch)
+        self.assertEqual(len(calls), 1)
+
     def test_the_daily_cap_refuses_another_post_exit_fetch(self):
         shadow_tape.ensure_schema(self.db)
         with sqlite3.connect(self.db) as conn:
@@ -653,6 +737,102 @@ class ReportTests(_TapeDb):
         self.assertIn("entry quotes: 1  exit quotes: 1", text)
         self.assertIn("mean entry spread %: 4.00", text)
         self.assertIn("mean exit spread %: 6.00", text)
+
+    def test_quote_delay_reports_recorded_r_beside_the_estimate(self):
+        import json
+        shadow_tape.ensure_schema(self.db)
+        entry = "2026-11-16T16:23:20Z"
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                """CREATE TABLE trade_history (
+                    id INTEGER PRIMARY KEY,
+                    closed_at TEXT,
+                    ticker TEXT,
+                    direction TEXT,
+                    strike REAL,
+                    notes TEXT,
+                    contract_json TEXT
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE position_marks (
+                    id INTEGER PRIMARY KEY,
+                    ts TEXT,
+                    trade_id TEXT,
+                    ask REAL
+                )"""
+            )
+            both = {
+                "trade_id": "t-both",
+                "quantity": 4,
+                "entry_timestamp": entry,
+            }
+            lack = {
+                "trade_id": "t-lack",
+                "quantity": 1,
+                "entry_timestamp": "2026-11-16T16:23:20Z",
+            }
+            conn.execute(
+                """INSERT INTO trade_history
+                   (closed_at, ticker, direction, strike, notes, contract_json)
+                   VALUES ('2026-11-16T17:33:10Z', 'GOOGL', 'CALL', 300,
+                           'EXIT:TAKE_PROFIT', ?)""",
+                (json.dumps(both),),
+            )
+            conn.execute(
+                """INSERT INTO trade_history
+                   (closed_at, ticker, direction, strike, notes, contract_json)
+                   VALUES ('2026-11-16T17:53:23Z', 'QQQ', 'CALL', 665,
+                           'EXIT:TIME_STOP', ?)""",
+                (json.dumps(lack),),
+            )
+            conn.execute(
+                """INSERT INTO position_marks (ts, trade_id, ask)
+                   VALUES ('2026-11-16T16:38:40Z', 't-both', 2.11)"""
+            )
+            conn.execute(
+                """INSERT INTO position_marks (ts, trade_id, ask)
+                   VALUES ('2026-11-16T16:38:40Z', 't-lack', 5.95)"""
+            )
+            conn.execute(
+                """INSERT INTO shadow_post_exit
+                   (session_date, trade_id, ticker, exit_at, bid_15)
+                   VALUES ('2026-11-16', 't-both', 'GOOGL',
+                           '2026-11-16T17:33:11Z', 2.35)"""
+            )
+            conn.execute(
+                """INSERT INTO shadow_post_exit
+                   (session_date, trade_id, ticker, exit_at, bid_15)
+                   VALUES ('2026-11-16', 't-lack', 'QQQ',
+                           '2026-11-16T17:53:23Z', NULL)"""
+            )
+        log = os.path.join(self.tmp.name, "bot-2026-11-16.log")
+        with open(log, "w", encoding="utf-8") as handle:
+            handle.write(
+                "[Exits] TRADE|v91c6693|2026-11-16|GOOGL|C|300|2026-12-04|"
+                "qty4|10:23|entry_mid 1.54|entry_ask 1.58|11:33|"
+                "exit_mid 2.48|exit_bid 2.44|TAKE_PROFIT|"
+                "pnl_mid +376|pnl_fill +344|planned_risk 124|R_fill +2.77|\n"
+            )
+            handle.write(
+                "[Exits] TRADE|v91c6693|2026-11-16|QQQ|C|665|2026-12-04|"
+                "qty1|10:23|entry_mid 5.175|entry_ask 5.19|11:53|"
+                "exit_mid 5.68|exit_bid 5.66|TIME_STOP|"
+                "pnl_mid +50|pnl_fill +47|planned_risk 104|R_fill +0.45|\n"
+            )
+        lines = shadow_tape.quote_delay_lines(
+            date(2026, 11, 16), db_path=self.db, logs_dir=self.tmp.name
+        )
+        text = "\n".join(lines)
+        self.assertIn("SHADOW QUOTE DELAY  (logged only; not a live rule)", text)
+        self.assertIn("GOOGL C 300 qty 4", text)
+        self.assertIn("recorded R +2.77", text)
+        self.assertIn("real-time R +0.77", text)
+        self.assertIn("QQQ C 665 qty 1", text)
+        self.assertIn("lack bid_15", text)
+        self.assertIn("trades 2  both 1  lack 1", text)
+        self.assertIn("recorded R +3.22", text)
+        self.assertIn("both-price recorded R +2.77  real-time R +0.77", text)
 
 
 class SessionLineTests(_TapeDb):

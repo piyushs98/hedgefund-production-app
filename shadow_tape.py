@@ -8,7 +8,10 @@ Yahoo budget for one regular session, before the extra calls:
   and one closing daily bar: 54 calls.
   D reads the chain that scan already fetched: 0 extra calls.
   C asks for one single-contract quote at +15, +30, +60 minutes and at
-  14:45 CT, and only when that pass does not already hold the row.
+  14:45 CT. +15 and +30 stay due from one minute before the target until
+  the cash close (15:00 CT, 12:00 CT on an early close), so a 5-minute
+  pass that misses a two-minute slot still fills them. A target at or
+  after the close is left NULL. +60 and 14:45 keep their own windows.
   That is at most 4 calls per close. Eight closes are 32 calls.
   54 + 32 = 86, under the 150/day cap.
   Thirty closes (the per-ticker entry cap across the book) would be
@@ -25,7 +28,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 CT = ZoneInfo("America/Chicago")
@@ -597,6 +600,37 @@ def _due(exit_at: datetime, now: datetime, minutes: int) -> bool:
     return target - timedelta(seconds=60) <= now < target + timedelta(seconds=60)
 
 
+def _cash_close(moment: datetime) -> datetime:
+    """Regular cash close is 15:00 CT. An early close is 12:00 CT."""
+    local = _as_ct(moment)
+    early = False
+    try:
+        import session_clock
+        early = bool(session_clock.is_early_close(local.date()))
+    except Exception:
+        early = False
+    clock = wall_time(12, 0) if early else wall_time(15, 0)
+    return datetime.combine(local.date(), clock, tzinfo=CT)
+
+
+def _market_closed(moment: datetime) -> bool:
+    local = _as_ct(moment)
+    return local >= _cash_close(local)
+
+
+def _slot_due(exit_at: datetime, now: datetime, minutes: int) -> bool:
+    """Due from one minute before the target until the cash close.
+
+    The exit pass is about five minutes apart, so a ±60 second window
+    misses the quote and never retries. A target at or after the close
+    is not fetched.
+    """
+    target = exit_at + timedelta(minutes=minutes)
+    if _market_closed(target) or _market_closed(now):
+        return False
+    return now >= target - timedelta(seconds=60)
+
+
 def _clock_due_1445(exit_at: datetime, now: datetime) -> bool:
     local = _as_ct(now)
     clock = local.time()
@@ -614,8 +648,8 @@ def _clock_due_1445(exit_at: datetime, now: datetime) -> bool:
 
 
 def _stopped(now: datetime) -> bool:
-    local = _as_ct(now)
-    return (local.hour, local.minute) >= (14, 55)
+    """No post-exit fetch after the cash close."""
+    return _market_closed(now)
 
 
 def _after_1445(now: datetime) -> bool:
@@ -761,9 +795,9 @@ def _checkpoints(conn, now, scored, fetch, session: str) -> None:
         if exit_at is None:
             continue
         pending = []
-        if row["mid_15"] is None and _due(exit_at, moment, 15):
+        if row["mid_15"] is None and _slot_due(exit_at, moment, 15):
             pending.append("15")
-        if row["mid_30"] is None and _due(exit_at, moment, 30):
+        elif row["mid_30"] is None and _slot_due(exit_at, moment, 30):
             pending.append("30")
         if row["mid_60"] is None and _due(exit_at, moment, 60):
             pending.append("60")
@@ -771,6 +805,10 @@ def _checkpoints(conn, now, scored, fetch, session: str) -> None:
             pending.append("1445")
         if not pending:
             continue
+        # One minute-slot per pass. A late pass must not stamp +15 and
+        # +30 with the same quote. +60 and 14:45 keep their windows.
+        if pending[0] in ("15", "30"):
+            pending = pending[:1]
         trade = {
             "ticker": row["ticker"],
             "direction": row["direction"],
@@ -1256,6 +1294,360 @@ def _fmt(value) -> str:
     if number is None:
         return "NULL"
     return f"{number:.2f}"
+
+
+_QUOTE_HEADER = "SHADOW QUOTE DELAY  (logged only; not a live rule)"
+_ASK_AFTER = timedelta(minutes=15)
+_ASK_TOLERANCE_S = 5 * 60
+
+
+def quote_delay_lines(day, *, db_path=None, logs_dir=None) -> list:
+    """Recorded R beside the 15-minute quote estimate. Read only.
+
+    Real-time entry is the contract ask nearest 15 minutes after entry,
+    used when that mark is within 5 minutes. Real-time exit is
+    shadow_post_exit.bid_15. R_rt uses the TRADE line's planned_risk.
+    A missing price stays a lack. Nothing here is a live rule.
+    """
+    try:
+        session = day if isinstance(day, date) else date.fromisoformat(str(day))
+    except ValueError:
+        session = date.today()
+    try:
+        return _quote_delay_lines(session, db_path, logs_dir)
+    except Exception as exc:
+        return [
+            _QUOTE_HEADER,
+            f"  SHADOW quote delay: unavailable ({type(exc).__name__})",
+        ]
+
+
+def latest_quote_delay_lines(db_path=None, logs_dir=None) -> list:
+    """The latest Chicago session that has a closed trade."""
+    try:
+        day = _latest_close_day(db_path)
+    except Exception as exc:
+        return [
+            _QUOTE_HEADER,
+            f"  SHADOW quote delay: unavailable ({type(exc).__name__})",
+        ]
+    if day is None:
+        return [
+            _QUOTE_HEADER,
+            "  trades 0  both 0  lack 0",
+            "  recorded R n/a  real-time R n/a",
+        ]
+    lines = quote_delay_lines(day, db_path=db_path, logs_dir=logs_dir)
+    return [_QUOTE_HEADER + f"  {day.isoformat()}", *lines[1:]]
+
+
+def _latest_close_day(db_path):
+    conn = _connect_ro(db_path)
+    if conn is None or not _has(conn, "trade_history"):
+        if conn is not None:
+            conn.close()
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT closed_at, notes FROM trade_history"
+        ).fetchall()
+    finally:
+        conn.close()
+    latest = None
+    for closed_at, notes in rows:
+        if str(notes or "").strip() == "PAPER_BUY_OPEN":
+            continue
+        moment = _parse_any(closed_at)
+        if moment is None:
+            continue
+        day = _as_ct(moment).date()
+        if latest is None or day > latest:
+            latest = day
+    return latest
+
+
+def _quote_delay_lines(day: date, db_path, logs_dir) -> list:
+    header = _QUOTE_HEADER
+    intro = (
+        "  real-time entry is the ask nearest 15 min after entry, within 5 min; "
+        "real-time exit is bid_15; "
+        "R_rt = (bid_15 - ask_15) x 100 x qty / planned_risk"
+    )
+    closes = _closed_rows(db_path, day)
+    posted = _posted_trades(day, logs_dir) if closes else []
+    used = set()
+    both = []
+    recorded = []
+    lack = 0
+    lines = [header, intro]
+    for trade in closes:
+        stamp = _take_stamp(posted, trade, used)
+        ask = _ask_after_entry(db_path, trade)
+        bid = _bid_15(db_path, trade)
+        planned = None if stamp is None else stamp.get("planned_risk")
+        r_fill = None if stamp is None else stamp.get("r_fill")
+        if r_fill is not None:
+            recorded.append(r_fill)
+        missing = _delay_lack(ask, bid, planned, stamp)
+        r_rt = None
+        if missing is None:
+            r_rt = (bid - ask) * 100.0 * trade["qty"] / planned
+            both.append((r_fill, r_rt))
+        else:
+            lack += 1
+        lines.append(_delay_line(trade, r_fill, r_rt, missing))
+    lines.append(
+        f"  trades {len(closes)}  both {len(both)}  lack {lack}"
+    )
+    lines.append(f"  recorded R {_signed(_sum_or_none(recorded))}")
+    if both:
+        lines.append(
+            "  both-price recorded R "
+            f"{_signed(sum(item[0] for item in both if item[0] is not None))}  "
+            f"real-time R {_signed(sum(item[1] for item in both))}"
+        )
+    else:
+        lines.append("  both-price recorded R n/a  real-time R n/a")
+    return lines
+
+
+def _delay_lack(ask, bid, planned, stamp):
+    if stamp is None or planned is None or planned == 0:
+        return "recorded R"
+    if ask is None:
+        return "ask_15"
+    if bid is None:
+        return "bid_15"
+    return None
+
+
+def _delay_line(trade, r_fill, r_rt, missing) -> str:
+    side = "C" if trade["direction"] == "CALL" else "P" if trade["direction"] == "PUT" else "?"
+    strike = trade["strike"]
+    strike_text = f"{strike:g}" if isinstance(strike, float) else str(strike)
+    clock = trade["entry"].astimezone(CT).strftime("%H:%M") if trade.get("entry") else "n/a"
+    rt = "n/a" if r_rt is None else _signed(r_rt)
+    rec = "n/a" if r_fill is None else _signed(r_fill)
+    text = (
+        f"  {trade['ticker']} {side} {strike_text} qty {trade['qty']}  "
+        f"{clock}  recorded R {rec}  real-time R {rt}"
+    )
+    if missing:
+        text += f"  lack {missing}"
+    return text
+
+
+def _signed(value) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:+.2f}"
+
+
+def _sum_or_none(values):
+    if not values:
+        return None
+    return sum(values)
+
+
+def _closed_rows(db_path, day: date) -> list:
+    conn = _connect_ro(db_path)
+    if conn is None or not _has(conn, "trade_history"):
+        if conn is not None:
+            conn.close()
+        return []
+    try:
+        rows = conn.execute(
+            """SELECT closed_at, ticker, direction, strike, notes, contract_json
+               FROM trade_history"""
+        ).fetchall()
+    finally:
+        conn.close()
+    import json
+    found = []
+    for closed_at, ticker, direction, strike, notes, blob in rows:
+        if str(notes or "").strip() == "PAPER_BUY_OPEN":
+            continue
+        moment = _parse_any(closed_at)
+        if moment is None or _as_ct(moment).date() != day:
+            continue
+        try:
+            contract = json.loads(blob or "{}")
+        except (TypeError, ValueError):
+            contract = {}
+        if not isinstance(contract, dict):
+            contract = {}
+        qty = contract.get("quantity")
+        try:
+            qty = int(qty)
+        except (TypeError, ValueError):
+            qty = 0
+        entry = _parse_any(contract.get("entry_timestamp") or contract.get("entry_time"))
+        side = str(direction or contract.get("direction") or "").upper()
+        if side in ("C", "CALL"):
+            side = "CALL"
+        elif side in ("P", "PUT"):
+            side = "PUT"
+        found.append({
+            "ticker": str(ticker or "").upper(),
+            "direction": side,
+            "strike": _float(strike if strike is not None else contract.get("strike")),
+            "qty": qty,
+            "entry": entry,
+            "trade_id": contract.get("trade_id"),
+            "reason": str(notes or ""),
+        })
+    found.sort(key=lambda item: item["entry"] or datetime.min.replace(tzinfo=timezone.utc))
+    return found
+
+
+def _posted_trades(day: date, logs_dir) -> list:
+    paths = _log_paths(day, logs_dir)
+    posted = []
+    seen = set()
+    for path in paths:
+        try:
+            handle = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with handle:
+            for line in handle:
+                idx = line.find("TRADE|")
+                if idx < 0:
+                    continue
+                parts = line[idx:].strip().split("|")
+                if len(parts) < 15 or parts[0] != "TRADE" or parts[2] != day.isoformat():
+                    continue
+                qty_raw = parts[7][3:] if parts[7].startswith("qty") else parts[7]
+                try:
+                    qty = int(float(qty_raw))
+                except (TypeError, ValueError):
+                    continue
+                planned = _named_float(parts, "planned_risk")
+                r_fill = _named_float(parts, "R_fill")
+                identity = (parts[1], parts[3], parts[4], parts[5], qty, parts[8], parts[11])
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                posted.append({
+                    "ticker": parts[3].upper(),
+                    "side": parts[4].upper(),
+                    "strike": _float(parts[5]),
+                    "qty": qty,
+                    "entry_hhmm": parts[8],
+                    "planned_risk": planned,
+                    "r_fill": r_fill,
+                })
+    return posted
+
+
+def _log_paths(day: date, logs_dir) -> list:
+    if logs_dir:
+        folder = str(logs_dir)
+        if not os.path.isdir(folder):
+            return []
+        names = [
+            name for name in os.listdir(folder)
+            if name.startswith("bot-") and name.endswith(".log")
+        ]
+        names.sort()
+        return [os.path.join(folder, name) for name in names]
+    path = resolve_bot_log(os.path.dirname(os.path.abspath(__file__)), day)
+    if path and os.path.isfile(path):
+        return [path]
+    return []
+
+
+def _named_float(parts, name: str):
+    prefix = name + " "
+    for part in parts:
+        if part.startswith(prefix):
+            return _float(part[len(prefix):])
+    return None
+
+
+def _take_stamp(posted, trade, used):
+    entry = trade.get("entry")
+    hhmm = entry.astimezone(CT).strftime("%H:%M") if entry is not None else ""
+    side = "C" if trade["direction"] == "CALL" else "P" if trade["direction"] == "PUT" else ""
+    for index, stamp in enumerate(posted):
+        if index in used:
+            continue
+        if stamp["ticker"] != trade["ticker"] or stamp["side"] != side:
+            continue
+        if stamp["qty"] != trade["qty"] or stamp["entry_hhmm"] != hhmm:
+            continue
+        if stamp["strike"] is None or trade["strike"] is None:
+            continue
+        if abs(stamp["strike"] - trade["strike"]) > 0.001:
+            continue
+        used.add(index)
+        return stamp
+    return None
+
+
+def _ask_after_entry(db_path, trade):
+    entry = trade.get("entry")
+    trade_id = trade.get("trade_id")
+    if entry is None or not trade_id:
+        return None
+    conn = _connect_ro(db_path)
+    if conn is None or not _has(conn, "position_marks"):
+        if conn is not None:
+            conn.close()
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT ts, ask FROM position_marks WHERE trade_id=? AND ask IS NOT NULL",
+            (trade_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    target = entry + _ASK_AFTER
+    best = None
+    for ts, ask in rows:
+        moment = _parse_any(ts)
+        if moment is None:
+            continue
+        delta = abs((moment - target).total_seconds())
+        if best is None or delta < best[0]:
+            best = (delta, _float(ask))
+    if best is None or best[0] > _ASK_TOLERANCE_S or best[1] is None:
+        return None
+    return best[1]
+
+
+def _bid_15(db_path, trade):
+    trade_id = trade.get("trade_id")
+    if not trade_id:
+        return None
+    conn = _connect_ro(db_path)
+    if conn is None or not _has(conn, "shadow_post_exit"):
+        if conn is not None:
+            conn.close()
+        return None
+    try:
+        row = conn.execute(
+            "SELECT bid_15 FROM shadow_post_exit WHERE trade_id=? ORDER BY id",
+            (trade_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return _float(row[0])
+
+
+def _parse_any(text):
+    if not text:
+        return None
+    raw = str(text).strip().replace("Z", "+00:00")
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
 
 
 def weekly_lines(db_path=None, now=None) -> list:

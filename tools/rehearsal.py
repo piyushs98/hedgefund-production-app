@@ -1860,6 +1860,24 @@ def _clear_harvest_flag(news: Path) -> None:
         conn.close()
 
 
+def _drop_live_futures(news: Path) -> None:
+    """Scenario k grades that a late harvest left ES=F at None.
+
+    The scan reads headlines from the last 18 wall-clock hours. The copy
+    still holds the live bot's overnight print, so the grade would see
+    that percent even when the harvest correctly skips the write. The
+    live database is not opened here.
+    """
+    conn = sqlite3.connect(news)
+    try:
+        conn.execute("DELETE FROM headlines WHERE ticker IN ('ES=F', 'NQ=F')")
+        conn.commit()
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+
+
 def _load_snapshot(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -1917,6 +1935,7 @@ def _run_named(name: str, snapshot_path: Path, state: Path | None, state_out: Pa
     _arm_chaos_env()
     if name == "k":
         _clear_harvest_flag(news)
+        _drop_live_futures(news)
     DISCORD_PATH = str(work / "discord.txt")
     LOG_PATH = str(work / "loop.log")
     print(f"[rehearsal] scenario {name or 'base'} temp {work}", file=sys.stderr)

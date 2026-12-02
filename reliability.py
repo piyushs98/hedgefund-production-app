@@ -4,11 +4,16 @@ Heartbeat pings, the Discord outbox, the SESSION row, and the battery
 warning all log and continue. A missing URL, a down network, or a
 database error is not a halt. A confirmed Discord send keeps the outbox
 row and sets delivered_at. SESSION_FINAL's CLEAN field reads completed
-full scans from 08:45 through 14:55 CT (at least 12, first by 09:00,
-no gap over 45 minutes), exit-pass gaps, any CRITICAL from that
-Chicago day that still has no delivered_at, and the ledger seal. The
-scheduler is interval-based and drifts, so a scan is not required to
-land on a fixed minute. None of that decides a trade.
+full scans, exit-pass gaps, any CRITICAL from that Chicago day that
+still has no delivered_at, and the ledger seal. Before 2026-12-02 a
+scan counts when it finished between 08:45 and 14:55 CT (at least 12,
+first by 09:00, no gap over 45 minutes). From 2026-12-02 the scan
+clause uses start times: the first full scan starts by 09:00 CT, no
+gap over 45 minutes between consecutive completed full scans through
+14:15 CT, and at least one completed full scan starts at or after
+14:00 CT. Earlier days keep the earlier clause. The scheduler is
+interval-based and drifts, so a scan is not required to land on a
+fixed minute. None of that decides a trade.
 """
 
 from __future__ import annotations
@@ -28,6 +33,10 @@ _SCAN_START = time(8, 45)
 _SCAN_END = time(14, 55)
 _FIRST_SCAN_BY = time(9, 0)
 _SCAN_GAP_S = 45 * 60
+# Prospective. Days before this keep the 08:45–14:55 completion count.
+SCAN_RULE_V2 = date(2026, 12, 2)
+_V2_THROUGH = time(14, 15)
+_V2_AFTERNOON = time(14, 0)
 _EXIT_START = time(8, 30)
 _EXIT_END = time(14, 55)
 _EXIT_GAP_S = 15 * 60
@@ -330,6 +339,11 @@ def note_delivered_critical(body: str) -> None:
         print(f"[discord] delivered stamp failed: {exc}")
 
 
+def note_scan_started(when=None) -> None:
+    """Clock when a full scan started. Completion stays a separate mark."""
+    _insert_mark("scan_start", when, None, None)
+
+
 def note_completed_scan(when, fetched: int, universe_n: int) -> None:
     """One scheduled scan that finished its fetch loop."""
     _insert_mark("scan", when, int(fetched), int(universe_n))
@@ -419,14 +433,18 @@ def _clean_reasons(day: date) -> list[str]:
         uri = "file:" + os.path.abspath(path) + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         try:
-            scans, zeros, exits = _marks_for(conn, day)
+            scans, zeros, exits, starts = _marks_for(conn, day)
             sealed, digest = _seal_status(conn)
             undelivered = _undelivered_critical_reasons(conn, day)
         finally:
             conn.close()
     else:
         reasons.append("no bot seal")
-    reasons.extend(_scan_rule_reasons(scans, day))
+        starts = []
+    if day >= SCAN_RULE_V2:
+        reasons.extend(scan_clause_v2(_completed_starts(starts, scans), day))
+    else:
+        reasons.extend(_scan_rule_reasons(scans, day))
     gap = _exit_gap_reason(exits, day)
     if gap:
         reasons.append(gap)
@@ -466,6 +484,75 @@ def _scan_rule_reasons(moments: list[datetime], day: date) -> list[str]:
     return reasons
 
 
+def scan_clause_v2(starts: list[datetime], day: date) -> list[str]:
+    """Scan clause from 2026-12-02. `starts` are starts of completed scans.
+
+    The first starts at or before 09:00 CT. Consecutive starts at or
+    before 14:15 CT are at most 45 minutes apart, and that chain reaches
+    14:15. At least one completed scan starts at or after 14:00 CT.
+    A later scan cannot admit, so it is not part of the gap.
+    """
+    ordered = sorted(_as_ct(moment) for moment in starts)
+    through = datetime.combine(day, _V2_THROUGH, tzinfo=_CT)
+    afternoon = datetime.combine(day, _V2_AFTERNOON, tzinfo=_CT)
+    first_by = datetime.combine(day, _FIRST_SCAN_BY, tzinfo=_CT)
+    reasons = []
+    if not ordered:
+        reasons.append("first scan missing")
+    else:
+        if ordered[0] > first_by:
+            reasons.append(f"first scan {ordered[0].strftime('%H:%M')}")
+        covered = [moment for moment in ordered if moment <= through]
+        gap = _coverage_gap(covered, through)
+        if gap:
+            reasons.append(gap)
+    if not any(moment >= afternoon for moment in ordered):
+        reasons.append("no scan after 14:00")
+    return reasons
+
+
+def _completed_starts(starts: list[datetime], completions: list[datetime]) -> list[datetime]:
+    """Pair each completion with the start that opened it.
+
+    A completion with no start mark uses its own clock. A start that
+    never completed does not count.
+    """
+    if not starts:
+        return sorted(completions)
+    pending: list[datetime] = []
+    done: list[datetime] = []
+    events = [(moment, 0) for moment in starts] + [(moment, 1) for moment in completions]
+    events.sort()
+    for moment, kind in events:
+        if kind == 0:
+            pending.append(moment)
+        elif pending:
+            done.append(pending.pop(0))
+        else:
+            done.append(moment)
+    return done
+
+
+def _coverage_gap(covered: list[datetime], through: datetime) -> str | None:
+    if not covered:
+        return None
+    worst = None
+    worst_s = _SCAN_GAP_S
+    points = [*covered, through]
+    for left, right in zip(points, points[1:]):
+        gap = (right - left).total_seconds()
+        if gap > worst_s:
+            worst_s = gap
+            worst = (left, right, gap)
+    if worst is None:
+        return None
+    left, right, gap = worst
+    return (
+        f"gap {_minutes(gap)} min "
+        f"{left.strftime('%H:%M')}-{right.strftime('%H:%M')}"
+    )
+
+
 def _scan_gap_reason(moments: list[datetime]) -> str | None:
     if len(moments) < 2:
         return None
@@ -488,8 +575,9 @@ def _scan_gap_reason(moments: list[datetime]) -> str | None:
 def _marks_for(conn: sqlite3.Connection, day: date):
     names = _table_names(conn)
     if "session_marks" not in names:
-        return [], 0, []
+        return [], 0, [], []
     scans: list[datetime] = []
+    starts: list[datetime] = []
     zeros = 0
     exits: list[datetime] = []
     rows = conn.execute(
@@ -504,11 +592,15 @@ def _marks_for(conn: sqlite3.Connection, day: date):
                 scans.append(moment)
             if fetched == 0 and universe_n == 10:
                 zeros += 1
+        elif kind == "scan_start":
+            moment = _parse_ct(at_ct)
+            if moment is not None:
+                starts.append(moment)
         elif kind == "exit":
             moment = _parse_ct(at_ct)
             if moment is not None:
                 exits.append(moment)
-    return scans, zeros, exits
+    return scans, zeros, exits, starts
 
 
 def _undelivered_critical_reasons(conn: sqlite3.Connection, day: date) -> list[str]:

@@ -1076,6 +1076,11 @@ def run_thirty_min_scan(
         _fa.note_scan()
     except Exception:
         pass
+    try:
+        import reliability
+        reliability.note_scan_started()
+    except Exception:
+        pass
     result = {
         "scan_id": scan_id,
         "mode": "thirty_min_scan",
