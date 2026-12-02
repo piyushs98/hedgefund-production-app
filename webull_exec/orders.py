@@ -163,6 +163,7 @@ def sell_limit(
     expiration: str,
     option_type: str,
     limit_price: float,
+    qty: int = 1,
 ) -> list[dict]:
     return [
         _base(
@@ -171,7 +172,7 @@ def sell_limit(
             order_type="LIMIT",
             side="SELL",
             ticker=ticker,
-            qty=1,
+            qty=qty,
             strike=strike,
             expiration=expiration,
             option_type=option_type,
@@ -179,3 +180,18 @@ def sell_limit(
             limit_price=limit_price,
         )
     ]
+
+
+def limit_replace(*, client_order_id: str, quantity: int, limit_price: float) -> dict:
+    """Body for POST /trading/orders/replace.
+
+    A stop-limit may change order_type only to LIMIT, plus time_in_force,
+    quantity, limit_price, and stop_price. This sends the LIMIT conversion.
+    """
+    return {
+        "client_order_id": client_order_id,
+        "order_type": "LIMIT",
+        "time_in_force": "DAY",
+        "quantity": str(int(quantity)),
+        "limit_price": money(limit_price),
+    }

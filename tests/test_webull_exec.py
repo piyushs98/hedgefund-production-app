@@ -8,11 +8,11 @@ import io
 import os
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import session_clock
-from webull_exec.broker import AccountSuffixError, BrokerError, choose_account
+from webull_exec.broker import AccountSuffixError, BrokerError, _position, choose_account
 from webull_exec.clock import entry_block
 from webull_exec.envfile import read_mode, set_mode_off
 from webull_exec.kill import flatten, shutdown
@@ -90,6 +90,12 @@ class FakeBroker:
         self.ask = 2.00
         self.quote_time = "2026-12-02T16:00:00Z"
         self.autofill = False
+        self.replaced = []
+        self.cancel_attempts = []
+        self.pending_for = None
+        self.clock = None
+        self.reject_cancel_pending = False
+        self.reject_replace = False
 
     def positions(self):
         return list(self.holdings)
@@ -98,12 +104,23 @@ class FakeBroker:
         return [row for row in self.orders.values() if row["status"] == "WORKING"]
 
     def order_status(self, client_order_id):
-        return dict(self.orders.get(client_order_id) or {
-            "client_order_id": client_order_id,
-            "status": "UNKNOWN",
-            "filled_qty": 0,
-            "avg_price": None,
-        })
+        raw = self.orders.get(client_order_id)
+        if raw is None:
+            return {
+                "client_order_id": client_order_id,
+                "status": "UNKNOWN",
+                "filled_qty": 0,
+                "avg_price": None,
+            }
+        row = dict(raw)
+        until = row.get("pending_until")
+        if until is not None and self.clock is not None and self.clock() < until:
+            row["status"] = "PENDING"
+        elif until is not None and str(row.get("status") or "").upper() == "PENDING":
+            row["status"] = "SUBMITTED"
+            self.orders[client_order_id]["status"] = "SUBMITTED"
+        row.pop("pending_until", None)
+        return row
 
     def place(self, orders, combo_id=None):
         self.placed.append((orders, combo_id))
@@ -114,12 +131,24 @@ class FakeBroker:
         if any(o.get("order_type") in self.reject_types for o in orders):
             return {"ok": False, "error": "stop rejected", "status": 400}
         for order in orders:
+            pending_until = None
+            status = "WORKING"
+            if self.pending_for is not None and self.clock is not None and order.get("side") == "BUY":
+                pending_until = self.clock() + self.pending_for
+                status = "PENDING"
+            leg = (order.get("legs") or [{}])[0]
             self.orders[order["client_order_id"]] = {
                 "client_order_id": order["client_order_id"],
-                "status": "WORKING",
+                "status": status,
                 "filled_qty": 0,
                 "avg_price": None,
                 "side": order["side"],
+                "order_type": order.get("order_type"),
+                "pending_until": pending_until,
+                "ticker": order.get("symbol"),
+                "strike": float(leg["strike_price"]) if leg.get("strike_price") is not None else None,
+                "expiration": leg.get("option_expire_date"),
+                "option_type": leg.get("option_type"),
             }
             if self.autofill and order["side"] == "BUY" and order["order_type"] == "LIMIT":
                 self._fill_buy(order)
@@ -148,10 +177,39 @@ class FakeBroker:
         self.holdings = []
 
     def cancel(self, client_order_id):
+        self.cancel_attempts.append(client_order_id)
+        current = self.order_status(client_order_id)
+        if str(current.get("status") or "").upper() in ("PENDING", "PENDING_SUBMIT") and self.reject_cancel_pending:
+            return {
+                "ok": False,
+                "error": "OPENAPI_ORDER_CAN_NOT_BE_CANCEL_FOR_PENDING_SUBMIT",
+                "status": 417,
+            }
         self.cancelled.append(client_order_id)
         if client_order_id in self.orders:
             self.orders[client_order_id]["status"] = "CANCELLED"
+            self.orders[client_order_id]["pending_until"] = None
+            for pos in self.holdings:
+                if pos.get("free_qty") == 0:
+                    pos["free_qty"] = pos.get("qty") or 1
         return {"ok": True}
+
+    def replace(self, client_order_id, modify):
+        self.replaced.append((client_order_id, dict(modify)))
+        if self.reject_replace:
+            return {"ok": False, "error": "replace rejected", "status": 400}
+        current = self.order_status(client_order_id)
+        if str(current.get("status") or "").upper() in ("PENDING", "PENDING_SUBMIT"):
+            return {"ok": False, "error": "pending", "status": 417}
+        row = self.orders.get(client_order_id)
+        if row is None:
+            return {"ok": False, "error": "missing", "status": 404}
+        row["order_type"] = modify.get("order_type") or row.get("order_type")
+        if modify.get("limit_price") is not None:
+            row["limit_price"] = modify["limit_price"]
+        row["status"] = "WORKING"
+        row["pending_until"] = None
+        return {"ok": True, "status": 200}
 
     def snapshot_option(self, *_args):
         return {
@@ -235,12 +293,12 @@ class EngineCase(unittest.TestCase):
         self.paper.clear()
         self.closes["t1"] = type("C", (), {"exit_bid": 2.40, "reason": "TIME_STOP"})()
         self.engine.tick(ct(self.day, 10, 5))
-        sells = [
-            call[0][0]
-            for call in self.broker.placed
-            if call[0][0]["side"] == "SELL" and call[0][0]["order_type"] == "LIMIT"
-        ]
-        self.assertEqual(sells[-1]["limit_price"], "2.40")
+        self.assertTrue(self.broker.replaced)
+        replaced_id, modify = self.broker.replaced[-1]
+        self.assertEqual(replaced_id, self.store.intent("t1")["stop_client_order_id"])
+        self.assertEqual(modify["order_type"], "LIMIT")
+        self.assertEqual(modify["limit_price"], "2.40")
+        self.assertEqual(self.store.intent("t1")["exit_client_order_id"], replaced_id)
         rows = self.store.conn.execute(
             """
             SELECT side, yahoo_bid, yahoo_ask, webull_bid, webull_ask, quote_time
@@ -286,22 +344,20 @@ class EngineCase(unittest.TestCase):
         self.engine.tick(ct(self.day, 10, 1))
         self.assertEqual(len(self.broker.placed), placed)
 
-    def test_rejected_stop_retries_the_other_type_once(self):
+    def test_rejected_stop_does_not_send_the_other_type(self):
         self.engine.boot(ct(self.day, 9, 0))
         self.broker.reject_stops = True
         self.broker.autofill = True
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
         stops = [call[0][0] for call in self.broker.placed if call[0][0]["side"] == "SELL"]
-        self.assertEqual([order["order_type"] for order in stops], ["STOP_LOSS_LIMIT", "STOP_LOSS"])
-        self.assertEqual(stops[0]["limit_price"], "1.47")
-        self.assertNotIn("limit_price", stops[1])
-        self.assertEqual(stops[1]["stop_price"], "1.60")
-        self.assertEqual(self.store.intent("t1")["state"], "protected")
+        self.assertEqual([order["order_type"] for order in stops], ["STOP_LOSS_LIMIT"])
+        self.assertEqual(stops[0]["time_in_force"], "DAY")
+        self.assertEqual(self.store.intent("t1")["state"], "filled_unprotected")
+        self.assertTrue(any("POSITION WITHOUT BROKER STOP" in msg for msg in self.alerts()))
         placed = len(self.broker.placed)
         self.engine.tick(ct(self.day, 10, 1))
         self.assertEqual(len(self.broker.placed), placed)
-        self.assertFalse(any("POSITION WITHOUT BROKER STOP" in msg for msg in self.alerts()))
 
     def test_both_stop_types_page_and_the_paper_exit_still_sells(self):
         self.engine.boot(ct(self.day, 9, 0))
@@ -326,15 +382,16 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(sells[-1]["limit_price"], "2.40")
         self.assertEqual(self.store.intent("t1")["state"], "exiting")
 
-    def test_stop_type_setting_selects_stop_loss(self):
+    def test_stop_type_setting_still_sends_stop_loss_limit(self):
         os.environ["WEBULL_STOP_TYPE"] = "STOP_LOSS"
         self.engine.boot(ct(self.day, 9, 0))
         self.broker.autofill = True
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
         stop = self.broker.placed[1][0][0]
-        self.assertEqual(stop["order_type"], "STOP_LOSS")
-        self.assertNotIn("limit_price", stop)
+        self.assertEqual(stop["order_type"], "STOP_LOSS_LIMIT")
+        self.assertEqual(stop["time_in_force"], "DAY")
+        self.assertEqual(stop["limit_price"], "1.47")
         self.assertEqual(self.store.intent("t1")["state"], "protected")
 
     def test_expiry_day_is_a_miss_with_no_order(self):
@@ -428,11 +485,13 @@ class EngineCase(unittest.TestCase):
         self.paper.clear()
         self.closes["t1"] = type("C", (), {"exit_bid": 2.40, "reason": "TIME_STOP"})()
         self.engine.tick(ct(self.day, 10, 5))
-        sell = [call for call in self.broker.placed if call[0][0]["side"] == "SELL" and call[0][0]["order_type"] == "LIMIT"][-1][0][0]
-        self.assertEqual(sell["limit_price"], "2.40")
-        self.assertIn(self.store.intent("t1")["stop_client_order_id"], self.broker.cancelled)
+        stop_id = self.store.intent("t1")["stop_client_order_id"]
+        self.assertEqual(self.broker.replaced[-1][0], stop_id)
+        self.assertEqual(self.broker.replaced[-1][1]["limit_price"], "2.40")
+        self.assertNotIn(stop_id, self.broker.cancelled)
         self.broker.bid = 2.10
         self.engine.tick(ct(self.day, 10, 6))
+        self.assertIn(stop_id, self.broker.cancelled)
         repriced = [call for call in self.broker.placed if call[0][0]["order_type"] == "LIMIT" and call[0][0]["side"] == "SELL"][-1][0][0]
         self.assertEqual(repriced["limit_price"], "2.10")
         self.engine.tick(ct(self.day, 10, 7))
@@ -704,16 +763,17 @@ class EngineCase(unittest.TestCase):
         self.assertTrue(all(line.startswith("[WEBULL SANDBOX] ") for line in self.engine.notify.sent))
         self.assertTrue(all("\n" not in line for line in self.engine.notify.sent))
 
-    def test_stop_fallback_is_named(self):
+    def test_stop_fallback_is_not_sent(self):
         self.engine.boot(ct(self.day, 9, 0))
         self.broker.reject_types = {"STOP_LOSS_LIMIT"}
         self.broker.autofill = True
         self.paper.append(paper())
         self.engine.tick(ct(self.day, 10, 0))
         stops = [line for line in self.engine.notify.sent if " STOP SET:" in line]
-        self.assertEqual(stops, [
-            "[WEBULL SANDBOX] STOP SET: SPY 2026-12-18 CALL 500 STOP_LOSS stop 1.60 fallback",
-        ])
+        self.assertEqual(stops, [])
+        self.assertTrue(any("POSITION WITHOUT BROKER STOP" in msg for msg in self.alerts()))
+        kinds = [call[0][0]["order_type"] for call in self.broker.placed if call[0][0]["side"] == "SELL"]
+        self.assertEqual(kinds, ["STOP_LOSS_LIMIT"])
 
     def test_stop_hit_closes_without_another_sell(self):
         self.engine.boot(ct(self.day, 9, 0))
@@ -764,6 +824,150 @@ class EngineCase(unittest.TestCase):
             "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 90s",
             self.engine.notify.sent,
         )
+
+    def _instant_sleep(self):
+        clock = {"t": 0.0}
+
+        def sleeper(seconds):
+            clock["t"] += seconds
+
+        self.engine._monotonic = lambda: clock["t"]
+        self.engine._sleep = sleeper
+        return clock
+
+    def test_pending_entry_is_not_cancelled_for_60s(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.when = ct(self.day, 10, 0)
+        self.broker.clock = lambda: self.when
+        self.broker.pending_for = timedelta(seconds=60)
+        self.broker.reject_cancel_pending = True
+        self.paper.append(paper())
+        self.engine.tick(self.when)
+        self.when = ct(self.day, 10, 0, 30)
+        self.engine.tick(self.when)
+        self.assertEqual(self.store.intent("t1")["state"], "working")
+        self.assertEqual(self.broker.cancel_attempts, [])
+        self.when = ct(self.day, 10, 1)
+        self.engine.tick(self.when)
+        self.assertEqual(self.store.intent("t1")["state"], "working")
+        self.assertEqual(self.broker.cancel_attempts, [])
+        buy_id = self.store.intent("t1")["entry_client_order_id"]
+        self.assertEqual(self.broker.order_status(buy_id)["status"], "SUBMITTED")
+        self.when = ct(self.day, 10, 2, 30)
+        self.engine.tick(self.when)
+        self.assertEqual(self.store.intent("t1")["state"], "miss")
+        self.assertEqual(self.store.intent("t1")["miss_reason"], "unfilled_90s")
+        self.assertIn(buy_id, self.broker.cancelled)
+
+    def test_pending_past_four_minutes_pages_and_is_not_cancelled(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.when = ct(self.day, 10, 0)
+        self.broker.clock = lambda: self.when
+        self.broker.pending_for = timedelta(seconds=300)
+        self.broker.reject_cancel_pending = True
+        self.paper.append(paper())
+        self.engine.tick(self.when)
+        self.when = ct(self.day, 10, 4)
+        self.engine.tick(self.when)
+        self.assertEqual(self.store.intent("t1")["state"], "working")
+        self.assertEqual(self.broker.cancel_attempts, [])
+        self.assertTrue(any("still PENDING" in msg for msg in self.alerts()))
+        buy_id = self.store.intent("t1")["entry_client_order_id"]
+        self._instant_sleep()
+        self.assertFalse(self.engine._cancel_confirmed(buy_id, alarm="cancel-pending-test"))
+        self.assertEqual(self.broker.cancelled, [])
+        self.assertEqual(self.broker.cancel_attempts, [])
+        self.assertTrue(any("cancel not confirmed" in msg for msg in self.alerts()))
+        stored = self.store.conn.execute(
+            "SELECT status, cancelled_at FROM live_orders WHERE client_order_id = ?",
+            (buy_id,),
+        ).fetchone()
+        self.assertEqual(stored["status"], "PENDING")
+        self.assertIsNone(stored["cancelled_at"])
+
+    def test_exit_does_not_sell_while_the_stop_is_pending(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.broker.autofill = True
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        stop_id = self.store.intent("t1")["stop_client_order_id"]
+        self.broker.orders[stop_id]["status"] = "PENDING"
+        self.broker.reject_cancel_pending = True
+        self.broker.holdings[0]["free_qty"] = 0
+        self._instant_sleep()
+        self.paper.clear()
+        self.closes["t1"] = type("C", (), {"exit_bid": 2.40, "reason": "TIME_STOP"})()
+        placed = len(self.broker.placed)
+        self.engine.tick(ct(self.day, 10, 5))
+        self.assertEqual(len(self.broker.placed), placed)
+        self.assertEqual(self.broker.cancelled, [])
+        self.assertEqual(self.store.intent("t1")["state"], "exiting")
+        self.assertIsNone(self.store.intent("t1")["exit_client_order_id"])
+        self.assertTrue(any("cancel not confirmed" in msg for msg in self.alerts()))
+
+    def test_replace_failure_cancels_then_sells_the_freed_qty(self):
+        self.engine.boot(ct(self.day, 9, 0))
+        self.broker.autofill = True
+        self.broker.reject_replace = True
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        self.broker.holdings[0]["free_qty"] = 0
+        self.paper.clear()
+        self.closes["t1"] = type("C", (), {"exit_bid": 2.40, "reason": "TIME_STOP"})()
+        self.engine.tick(ct(self.day, 10, 5))
+        stop_id = self.store.intent("t1")["stop_client_order_id"]
+        self.assertIn(stop_id, self.broker.cancelled)
+        sells = [
+            call[0][0]
+            for call in self.broker.placed
+            if call[0][0]["side"] == "SELL" and call[0][0]["order_type"] == "LIMIT"
+        ]
+        self.assertEqual(sells[-1]["limit_price"], "2.40")
+        self.assertEqual(sells[-1]["quantity"], "1")
+        self.assertEqual(self.broker.holdings[0]["free_qty"], 1)
+
+    def test_heartbeat_logs_the_reason_without_the_url(self):
+        old = os.environ.get("WEBULL_HEARTBEAT_URL")
+
+        def restore():
+            if old is None:
+                os.environ.pop("WEBULL_HEARTBEAT_URL", None)
+            else:
+                os.environ["WEBULL_HEARTBEAT_URL"] = old
+
+        self.addCleanup(restore)
+        os.environ["WEBULL_HEARTBEAT_URL"] = "https://hooks.example.test/secret-path?account_id=ABCDEFGHIJKLMNOP"
+
+        def boom(url, timeout=3):
+            raise OSError(f"nodename nor servname {url} account_id=ABCDEFGHIJKLMNOP")
+
+        notifier = Notifier(self.store, opener=boom)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            notifier.heartbeat()
+        text = buf.getvalue()
+        self.assertIn("[webull] heartbeat failed: OSError:", text)
+        self.assertIn("nodename nor servname", text)
+        self.assertNotIn("hooks.example.test", text)
+        self.assertNotIn("ABCDEFGHIJKLMNOP", text)
+        self.assertIn("…MNOP", text)
+
+    def test_position_reads_exercise_price_and_leg_quantity(self):
+        parsed = _position({
+            "instrument_type": "OPTION",
+            "symbol": "SPY",
+            "quantity": "1",
+            "option_type": "CALL",
+            "option_exercise_price": "742",
+            "option_expire_date": "2026-12-04",
+            "legs": [{"quantity": "0", "symbol": "SPY"}],
+        })
+        self.assertEqual(parsed["ticker"], "SPY")
+        self.assertEqual(parsed["option_type"], "CALL")
+        self.assertEqual(parsed["strike"], 742.0)
+        self.assertEqual(parsed["expiration"], "2026-12-04")
+        self.assertEqual(parsed["qty"], 1)
+        self.assertEqual(parsed["free_qty"], 0.0)
 
     def test_price_gap_does_not_send(self):
         self.assertEqual(entry_limit_price(2.65, 2.70), ("2.75", None))
@@ -1133,6 +1337,17 @@ class KillSwitch(unittest.TestCase):
                 self.cancelled.append(client_order_id)
                 self.orders = []
                 return {"ok": True}
+
+            def order_status(self, client_order_id):
+                for order in self.orders:
+                    if order.get("client_order_id") == client_order_id:
+                        return dict(order)
+                return {
+                    "client_order_id": client_order_id,
+                    "status": "CANCELLED",
+                    "filled_qty": 0,
+                    "avg_price": None,
+                }
 
             def place(self, orders, combo_id=None):
                 self.placed.append(orders)

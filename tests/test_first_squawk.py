@@ -82,6 +82,22 @@ class ReleaseNumberTests(unittest.TestCase):
             parse_release_numbers("US OCT. INDUSTRIAL PRODUCTION FALLS 0.4% M/M; EST. +0.1%"),
             (None, "+0.1%", None),
         )
+        self.assertEqual(
+            parse_release_numbers("US NOV. ISM MANUFACTURING INDEX FALLS TO 55.4; EST. 55"),
+            ("55.4", "55", None),
+        )
+        self.assertEqual(
+            parse_release_numbers("US NOV. ISM SERVICES RISES TO 52.1; EST. 50.5"),
+            ("52.1", "50.5", None),
+        )
+        self.assertEqual(
+            parse_release_numbers("INDEX TO 48.0"),
+            ("48.0", None, None),
+        )
+        self.assertEqual(
+            parse_release_numbers("The print is at 8:30 EST. FROM 8:30 TO 9:00"),
+            (None, None, None),
+        )
 
     def test_ppi_components_stay_on_their_own_series(self):
         posts = (

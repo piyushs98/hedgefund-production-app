@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 
+from webull_exec.broker import scrub
 from webull_exec.clock import at_or_after, entry_block, flat_at, now_ct
 from webull_exec.envfile import set_mode_off
 from webull_exec.mode import orders_allowed
 from webull_exec.limits import (
+    CANCEL_BUDGET_S,
+    CANCEL_RETRY_S,
     DAILY_STOP_R,
+    ENTRY_CAP_S,
     ENTRY_WAIT_S,
     EXIT_CRITICAL_S,
     EXIT_REPRICE_S,
@@ -16,20 +21,56 @@ from webull_exec.limits import (
     MAX_PREMIUM,
     TICKERS,
     account_equity,
-    configured_stop_type,
     cumulative_loss_cap,
     daily_loss_limit,
     equity_line,
     floor_level,
     entry_limit_price,
     money,
-    other_stop_type,
     review_level,
     stop_limit_price,
 )
-from webull_exec.orders import entry_limit, protective_stop, sell_limit
+from webull_exec.orders import entry_limit, limit_replace, protective_stop, sell_limit
+
+_PENDING = {"PENDING", "PENDING_SUBMIT"}
+_CANCELLED = {"CANCELLED", "CANCELED"}
+_RESTING = _PENDING | {"SUBMITTED", "WORKING", "ACK", "PARTIAL"}
 
 HALT_NAME = "webull_exec.halt"
+
+
+def _order_state(detail: dict | None) -> str:
+    if not isinstance(detail, dict):
+        return ""
+    return str(detail.get("status") or "").strip().upper()
+
+
+def _miss_reason(gone: bool, past_flat: bool) -> str:
+    if past_flat:
+        return "flatten"
+    if gone:
+        return "paper_gone"
+    return "unfilled_90s"
+
+
+def _contract_key(obj: dict) -> tuple:
+    try:
+        strike = round(float(obj.get("strike")), 3)
+    except (TypeError, ValueError):
+        strike = None
+    kind = str(obj.get("option_type") or "").upper()
+    if kind.startswith("C"):
+        kind = "C"
+    elif kind.startswith("P"):
+        kind = "P"
+    else:
+        kind = kind[:1]
+    return (
+        str(obj.get("ticker") or "").upper(),
+        str(obj.get("expiration") or "")[:10],
+        kind,
+        strike,
+    )
 
 
 def _utc(now: datetime) -> str:
@@ -200,6 +241,11 @@ class Engine:
         self._last_heartbeat: datetime | None = None
         self._sweep_marked = False
         self._sweep_open = False
+        self._sleep = time.sleep
+        self._monotonic = time.monotonic
+        self._saw_pending: set[str] = set()
+        self._fill_from: dict[str, str] = {}
+        self._replaced_contracts: set[tuple] = set()
 
     def boot(self, now: datetime) -> None:
         self.baseline = {row.trade_id for row in self.paper_opens()}
@@ -483,39 +529,122 @@ class Engine:
             if row["state"] == "filled_unprotected":
                 self._place_stop(row, now)
             return
-        status = self.broker.order_status(row["entry_client_order_id"])
-        if str(status.get("status") or "").upper() == "PARTIAL":
+        client_id = row["entry_client_order_id"]
+        status = self.broker.order_status(client_id)
+        state = _order_state(status)
+        if state == "PARTIAL":
             self._on_partial(row, status, now)
             return
-        age = _elapsed(now, row.get("submitted_at")) or 0
-        gone = row["trade_id"] not in live_ids and row["trade_id"] not in self.baseline
-        if age >= ENTRY_WAIT_S or gone:
-            self._cancel(row["entry_client_order_id"])
-            if row.get("combo") and row.get("stop_client_order_id"):
-                self._cancel(row["stop_client_order_id"])
-            row["state"] = "miss"
-            row["miss_reason"] = "unfilled_90s" if not gone else "paper_gone"
-            self.store.upsert_intent(row)
-            print(f"[webull] miss {row['ticker']} {row['trade_id']} {row['miss_reason']}")
-            self._note_miss(row, row["miss_reason"], now)
-
-    def _cancel(self, client_order_id: str | None) -> None:
-        """Cancel, then store the order status read at that moment."""
-        if not client_order_id:
+        if state in _PENDING:
+            self._saw_pending.add(client_id)
+            total = _elapsed(now, row.get("submitted_at")) or 0
+            if total >= ENTRY_CAP_S:
+                self.notify.critical(
+                    f"entry-pending-cap-{row['trade_id']}",
+                    f"entry still {state} {int(total)}s after submit {row['ticker']} {row['trade_id']}",
+                )
             return
-        self.broker.cancel(client_order_id)
+        if client_id not in self._fill_from:
+            if client_id in self._saw_pending:
+                self._fill_from[client_id] = _utc(now)
+            else:
+                self._fill_from[client_id] = row.get("submitted_at") or _utc(now)
+        fill_age = _elapsed(now, self._fill_from.get(client_id)) or 0
+        total = _elapsed(now, row.get("submitted_at")) or 0
+        gone = row["trade_id"] not in live_ids and row["trade_id"] not in self.baseline
+        past_flat = at_or_after(now, flat_at(now_ct(now).date()))
+        if fill_age < ENTRY_WAIT_S and total < ENTRY_CAP_S and not gone and not past_flat:
+            return
+        if state in _CANCELLED | {"REJECTED", "FAILED"}:
+            self._mark_entry_miss(row, now, _miss_reason(gone, past_flat))
+            return
+        if past_flat:
+            reason = "flatten"
+        elif gone:
+            reason = "paper_gone"
+        else:
+            reason = "unfilled_90s"
+        self._abandon_entry(row, now, reason)
+
+    def _mark_entry_miss(self, row: dict, now: datetime, reason: str) -> None:
+        row["state"] = "miss"
+        row["miss_reason"] = reason
+        self.store.upsert_intent(row)
+        print(f"[webull] miss {row['ticker']} {row['trade_id']} {reason}")
+        self._note_miss(row, reason, now)
+
+    def _abandon_entry(self, row: dict, now: datetime, reason: str) -> bool:
+        """Cancel the working buy once it is cancellable. Stay working until then."""
+        client_id = row.get("entry_client_order_id")
+        if not self._cancel_confirmed(client_id, alarm=f"cancel-{client_id}"):
+            return False
+        if row.get("combo") and row.get("stop_client_order_id"):
+            self._cancel_confirmed(
+                row["stop_client_order_id"],
+                alarm=f"cancel-{row['stop_client_order_id']}",
+            )
+        self._mark_entry_miss(row, now, reason)
+        return True
+
+    def _read_status(self, client_order_id: str) -> dict:
         try:
             detail = self.broker.order_status(client_order_id) or {}
         except Exception:
-            detail = {}
-        if not isinstance(detail, dict):
-            detail = {}
-        state = str(detail.get("status") or "").strip().upper() or "UNKNOWN"
-        self.store.mark_order(client_order_id, state, cancelled=True, response=detail)
+            return {}
+        return detail if isinstance(detail, dict) else {}
+
+    def _cancel_confirmed(self, client_order_id: str | None, *, alarm: str) -> bool:
+        """Retry every 5s for up to 60s. Do not call cancel while pending.
+
+        Returns True only after the status is CANCELLED. A still-pending
+        order is not marked cancelled. The last failure pages CRITICAL.
+        """
+        if not client_order_id:
+            return True
+        started = self._monotonic()
+        last_error = ""
+        while True:
+            detail = self._read_status(client_order_id)
+            state = _order_state(detail)
+            if state in _CANCELLED:
+                self.store.mark_order(client_order_id, state, cancelled=True, response=detail)
+                return True
+            try:
+                filled_qty = float(detail.get("filled_qty") or 0)
+            except (TypeError, ValueError):
+                filled_qty = 0.0
+            if state == "FILLED" or filled_qty >= 1:
+                return False
+            if state not in _PENDING:
+                try:
+                    result = self.broker.cancel(client_order_id)
+                except Exception as exc:
+                    result = {"ok": False, "error": scrub(str(exc))}
+                if isinstance(result, dict) and result.get("error"):
+                    last_error = scrub(str(result.get("error")))
+                detail = self._read_status(client_order_id)
+                state = _order_state(detail)
+                if state in _CANCELLED:
+                    self.store.mark_order(client_order_id, state, cancelled=True, response=detail)
+                    return True
+            if self._monotonic() - started >= CANCEL_BUDGET_S:
+                shown = state or "UNKNOWN"
+                extra = f" {last_error}" if last_error else ""
+                self.notify.critical(
+                    alarm,
+                    f"cancel not confirmed {client_order_id} status {shown}{extra}",
+                )
+                if state:
+                    self.store.mark_order(client_order_id, state, cancelled=False, response=detail)
+                return False
+            self._sleep(CANCEL_RETRY_S)
 
     def _on_partial(self, row: dict, status: dict, now: datetime) -> None:
-        self._cancel(row["entry_client_order_id"])
+        client_id = row["entry_client_order_id"]
+        confirmed = self._cancel_confirmed(client_id, alarm=f"cancel-{client_id}")
         filled_qty = float(status.get("filled_qty") or 0)
+        if not confirmed and filled_qty < 1:
+            return
         if filled_qty >= 1:
             row["state"] = "protected" if row.get("combo") else "filled_unprotected"
             row["filled_at"] = _utc(now)
@@ -543,12 +672,10 @@ class Engine:
         return False, None
 
     def _place_stop(self, row: dict, now: datetime) -> None:
+        """The only stop this book sends is STOP_LOSS_LIMIT DAY."""
         if row.get("miss_reason") == "no_broker_stop":
             return
-        preferred = configured_stop_type()
-        if self._send_stop(row, now, preferred, fallback=False):
-            return
-        if self._send_stop(row, now, other_stop_type(preferred), fallback=True):
+        if self._send_stop(row, now, "STOP_LOSS_LIMIT", fallback=False):
             return
         row["state"] = "filled_unprotected"
         row["miss_reason"] = "no_broker_stop"
@@ -637,11 +764,46 @@ class Engine:
             snap.get("symbol"),
         )
 
+    def _position_for(self, row: dict) -> dict | None:
+        for pos in self.broker.positions():
+            if _same(pos, row):
+                return pos
+        return None
+
+    def _free_qty(self, row: dict) -> float:
+        pos = self._position_for(row)
+        if pos is None:
+            return 0.0
+        if pos.get("free_qty") is not None:
+            try:
+                return float(pos["free_qty"])
+            except (TypeError, ValueError):
+                return 0.0
+        try:
+            return float(pos.get("qty") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _resting(self, client_order_id: str | None) -> bool:
+        if not client_order_id:
+            return False
+        return _order_state(self._read_status(client_order_id)) in _RESTING
+
+    def _replace_stop(self, client_order_id: str, limit: float, qty: int) -> bool:
+        """Turn a resting stop-limit into a marketable LIMIT sell. False if unsupported."""
+        fn = getattr(self.broker, "replace", None)
+        if fn is None or qty < 1:
+            return False
+        modify = limit_replace(client_order_id=client_order_id, quantity=qty, limit_price=limit)
+        try:
+            result = fn(client_order_id, modify)
+        except Exception:
+            return False
+        return bool(isinstance(result, dict) and result.get("ok"))
+
     def _start_exit(self, row: dict, now: datetime, why: str) -> None:
         if why in ("paper_close", "flatten"):
             row["miss_reason"] = why
-        if row.get("stop_client_order_id"):
-            self._cancel(row["stop_client_order_id"])
         close = self.paper_close(row["trade_id"])
         yahoo_bid = None if close is None else close.exit_bid
         snap = self._option_quote(row)
@@ -655,9 +817,42 @@ class Engine:
             row["exit_started_at"] = row.get("exit_started_at") or _utc(now)
             self.store.upsert_intent(row)
             return
-        self._send_exit(row, now, float(bid), why)
+        limit = float(bid)
+        stop_id = row.get("stop_client_order_id")
+        if self._resting(stop_id):
+            pos = self._position_for(row)
+            try:
+                qty = int(float(pos.get("qty") or 1)) if pos else 1
+            except (TypeError, ValueError):
+                qty = 1
+            if qty >= 1 and self._replace_stop(stop_id, limit, qty):
+                row["exit_client_order_id"] = stop_id
+                row["exit_limit"] = limit
+                row["state"] = "exiting"
+                row["exit_started_at"] = row.get("exit_started_at") or _utc(now)
+                row["exit_order_at"] = _utc(now)
+                row["paper_exit_bid"] = limit
+                self.store.upsert_intent(row)
+                self._replaced_contracts.add(_contract_key(row))
+                return
+            if not self._cancel_confirmed(stop_id, alarm=f"cancel-{stop_id}"):
+                row["state"] = "exiting"
+                row["exit_started_at"] = row.get("exit_started_at") or _utc(now)
+                self.store.upsert_intent(row)
+                return
+        free = self._free_qty(row)
+        if free < 1:
+            self.notify.critical(
+                f"free-{row['trade_id']}",
+                f"no free quantity to sell {row['ticker']} {row['trade_id']}",
+            )
+            row["state"] = "exiting"
+            row["exit_started_at"] = row.get("exit_started_at") or _utc(now)
+            self.store.upsert_intent(row)
+            return
+        self._send_exit(row, now, limit, why, qty=max(1, int(free)))
 
-    def _send_exit(self, row: dict, now: datetime, limit: float, why: str) -> None:
+    def _send_exit(self, row: dict, now: datetime, limit: float, why: str, qty: int = 1) -> None:
         day = now_ct(now).date().strftime("%Y%m%d")
         kind = "r" if row.get("exit_client_order_id") else "x"
         if why == "flatten":
@@ -670,6 +865,7 @@ class Engine:
             expiration=row["expiration"],
             option_type=row["option_type"],
             limit_price=limit,
+            qty=max(1, int(qty)),
         )
         self._pending(exit_id, row["trade_id"], "exit", payload[0])
         result = self.broker.place(payload, None)
@@ -683,6 +879,9 @@ class Engine:
         self.store.upsert_intent(row)
 
     def _manage_exit(self, row: dict, now: datetime) -> None:
+        if not row.get("exit_client_order_id"):
+            self._start_exit(row, now, row.get("miss_reason") or "paper_close")
+            return
         status = self.broker.order_status(row["exit_client_order_id"]) if row.get("exit_client_order_id") else {"status": "UNKNOWN", "filled_qty": 0}
         state = str(status.get("status") or "").upper()
         if state == "FILLED" or float(status.get("filled_qty") or 0) >= 1:
@@ -695,7 +894,8 @@ class Engine:
         age_order = _elapsed(now, row.get("exit_order_at")) or 0
         age_exit = _elapsed(now, row.get("exit_started_at")) or 0
         if not row.get("repriced") and age_order >= EXIT_REPRICE_S and row.get("exit_client_order_id"):
-            self._cancel(row["exit_client_order_id"])
+            if not self._cancel_confirmed(row["exit_client_order_id"], alarm=f"cancel-{row['exit_client_order_id']}"):
+                return
             snap = self._option_quote(row)
             self._save_quote(row["trade_id"], "exit", row.get("paper_exit_bid"), None, snap)
             fresh = snap.get("bid")
@@ -786,14 +986,8 @@ class Engine:
     def _flatten_all(self, now: datetime) -> None:
         for row in list(self.store.open_intents()):
             if row["state"] == "working":
-                self.broker.cancel(row["entry_client_order_id"])
-                if row.get("stop_client_order_id"):
-                    self.broker.cancel(row["stop_client_order_id"])
-                row["state"] = "miss"
-                row["miss_reason"] = "flatten"
-                self.store.upsert_intent(row)
-                self._note_miss(row, "flatten")
-            elif row["state"] in ("protected", "filled_unprotected"):
+                self._abandon_entry(row, now, "flatten")
+            elif row["state"] in ("protected", "filled_unprotected", "exiting"):
                 self._start_exit(row, now, "flatten")
 
     def _maybe_reconcile(self, now: datetime) -> None:
@@ -839,16 +1033,76 @@ class Engine:
         self.halt_path.write_text("disabled\n", encoding="utf-8")
 
     def _cancel_orders(self, orders: list[dict]) -> None:
+        """Prefer a replace of a resting stop into a limit. Otherwise cancel with retries."""
+        positions = []
+        try:
+            positions = self.broker.positions()
+        except Exception:
+            positions = []
+        used: set[str] = set()
+        for pos in positions:
+            if pos.get("strike") is None:
+                continue
+            match = None
+            for order in orders:
+                if _contract_key(order) != _contract_key(pos):
+                    continue
+                kind = str(order.get("order_type") or "").upper()
+                side = str(order.get("side") or "").upper()
+                if kind.startswith("STOP") or side == "SELL":
+                    match = order
+                    break
+            if match is None or not match.get("client_order_id"):
+                continue
+            client_order_id = match["client_order_id"]
+            try:
+                bid = self.broker.snapshot_bid(
+                    pos["ticker"],
+                    pos["expiration"],
+                    pos.get("option_type") or "CALL",
+                    float(pos["strike"]),
+                )
+                qty = int(float(pos.get("qty") or 1))
+            except (TypeError, ValueError):
+                bid, qty = None, 1
+            if bid and bid > 0 and qty >= 1 and self._replace_stop(client_order_id, float(bid), qty):
+                used.add(client_order_id)
+                self._replaced_contracts.add(_contract_key(pos))
         for order in orders:
             client_order_id = order.get("client_order_id")
-            if client_order_id:
-                self.broker.cancel(client_order_id)
+            if client_order_id and client_order_id not in used:
+                self._cancel_confirmed(client_order_id, alarm=f"cancel-{client_order_id}")
 
     def _sell_positions(self, positions: list[dict], now: datetime, intent_name: str) -> None:
         day = now_ct(now).date().strftime("%Y%m%d")
+        fresh = []
+        try:
+            fresh = self.broker.positions()
+        except Exception:
+            fresh = list(positions)
         for pos in positions:
             if not pos.get("ticker") or pos.get("strike") is None or not pos.get("expiration"):
                 self.notify.critical("boot-unknown", "open position missing contract fields")
+                continue
+            if _contract_key(pos) in self._replaced_contracts:
+                continue
+            current = pos
+            for row in fresh:
+                if _contract_key(row) == _contract_key(pos):
+                    current = row
+                    break
+            if current.get("free_qty") is None:
+                free = float(current.get("qty") or 0)
+            else:
+                try:
+                    free = float(current.get("free_qty"))
+                except (TypeError, ValueError):
+                    free = 0.0
+            if free < 1:
+                self.notify.critical(
+                    f"{intent_name}-free-{pos.get('ticker')}",
+                    f"no free quantity to sell {pos.get('ticker')} {pos.get('expiration')} {pos.get('option_type')} {pos.get('strike')}",
+                )
                 continue
             bid = self.broker.snapshot_bid(pos["ticker"], pos["expiration"], pos.get("option_type") or "CALL", float(pos["strike"]))
             if bid is None or bid <= 0:
@@ -865,6 +1119,7 @@ class Engine:
                 expiration=pos["expiration"],
                 option_type=pos.get("option_type") or "CALL",
                 limit_price=float(bid),
+                qty=max(1, int(free)),
             )
             self._pending(exit_id, intent_name, "flatten", payload[0])
             result = self.broker.place(payload, None)

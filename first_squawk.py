@@ -41,6 +41,12 @@ _LEADING_ACTUAL = re.compile(
     rf"({_NUMBER})(?![\d%A-Za-z])\s*\(\s*(?:EST|EXP|CONSENSUS|FORECAST)\b",
     re.I,
 )
+# "FALLS TO 55.4" and "TO 55.4". A clock ("TO 9:00") is not an actual.
+# "EST. 55" has no word TO, so the forecast alias still owns that number.
+_TO_ACTUAL = re.compile(
+    rf"\bTO\s+({_NUMBER})(?![\d%A-Za-z:])",
+    re.I,
+)
 _PRIOR_LABEL = re.compile(
     rf"\b(?:PREVIOUS|PRIOR|PREV)\b\s*:?\s*({_NUMBER})(?![\d%A-Za-z])",
     re.I,
@@ -76,10 +82,11 @@ def parse_release_numbers(text: str) -> tuple[str | None, str | None, str | None
 
     Forecast is Forecast, or EST / EXP / CONSENSUS when the word comes
     before the number. Prior is Prior, or PREVIOUS / PRIOR / PREV on
-    either side of the number. A missing token stays None.
+    either side of the number. "TO <number>" and "RISES/FALLS TO
+    <number>" are the actual. A missing token stays None.
     """
     raw = text or ""
-    actual = _first_number(raw, (_FIELD["actual"], _LEADING_ACTUAL))
+    actual = _first_number(raw, (_FIELD["actual"], _LEADING_ACTUAL, _TO_ACTUAL))
     forecast = _first_number(raw, (_FIELD["forecast"], _FORECAST_ALIAS))
     prior = _first_number(raw, (_FIELD["prior"], _PRIOR_LABEL, _PRIOR_AFTER))
     return actual, forecast, prior

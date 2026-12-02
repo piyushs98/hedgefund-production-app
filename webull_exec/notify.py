@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from webull_exec.broker import scrub
 from webull_exec.mode import execution_mode
 
 
@@ -65,8 +66,8 @@ class Notifier:
             return
         try:
             self.opener(url, timeout=3)
-        except Exception:
-            print("[webull] heartbeat failed")
+        except Exception as exc:
+            print(f"[webull] heartbeat failed: {scrub(type(exc).__name__ + ': ' + str(exc))}")
 
     def _emit(self, text: str) -> None:
         print(text)

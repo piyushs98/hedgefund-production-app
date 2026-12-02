@@ -14,6 +14,8 @@ _SECRET = re.compile(
     r"(?i)(x-access-token|app_secret|app_key|x-signature|authorization)"
     r"(\s*[=:]\s*)\S+"
 )
+_URL = re.compile(r"https?://\S+", re.I)
+_ACCOUNT_QUERY = re.compile(r"(?i)(account[_-]?id\s*[=:/]\s*)([A-Za-z0-9_\-]+)")
 
 
 class BrokerError(RuntimeError):
@@ -27,7 +29,16 @@ class AccountSuffixError(BrokerError):
 
 
 def scrub(text: str) -> str:
+    """Drop secrets, URLs, and account ids. The last four of an id may remain."""
     cleaned = _SECRET.sub(r"\1\2[redacted]", str(text))
+    cleaned = _URL.sub("[url]", cleaned)
+
+    def _mask(match: re.Match) -> str:
+        token = match.group(2)
+        tail = token[-4:] if len(token) > 4 else "****"
+        return match.group(1) + "…" + tail
+
+    cleaned = _ACCOUNT_QUERY.sub(_mask, cleaned)
     return cleaned[:500]
 
 
@@ -294,6 +305,18 @@ class SdkBroker:
             return {"ok": False, "error": str(exc), "status": exc.status}
         return {"ok": True, "status": _status(response)}
 
+    def replace(self, client_order_id: str, modify: dict) -> dict:
+        """POST /trading/orders/replace. modify is one modify_orders item."""
+        body = dict(modify)
+        body["client_order_id"] = client_order_id
+        try:
+            response = self._call(
+                lambda: self._trade.order_v3.replace_order(self.account_id, [body])
+            )
+        except BrokerError as exc:
+            return {"ok": False, "error": scrub(str(exc)), "status": exc.status}
+        return {"ok": True, "status": _status(response), "body": _public_body(_body(response))}
+
     def snapshot_option(
         self, ticker: str, expiration: str, option_type: str, strike: float
     ) -> dict:
@@ -411,35 +434,75 @@ def _public_body(payload: Any) -> dict:
     return redacted
 
 
+def _leg_free(raw: dict) -> float | None:
+    """legs[].quantity is the amount available for trading. None if absent."""
+    legs = raw.get("legs")
+    if not isinstance(legs, list) or not legs:
+        return None
+    total = 0.0
+    seen = False
+    for leg in legs:
+        if not isinstance(leg, dict):
+            continue
+        number = _num(leg.get("quantity") if "quantity" in leg else leg.get("qty"))
+        if number is None:
+            continue
+        total += number
+        seen = True
+    return total if seen else None
+
+
 def _position(raw: dict) -> dict | None:
     symbol = str(raw.get("symbol") or raw.get("option_symbol") or "")
     qty = _num(raw.get("quantity") or raw.get("qty") or raw.get("position"))
     if qty is None:
         qty = _num(raw.get("position_qty"))
-    ticker = str(raw.get("underlying_symbol") or raw.get("ticker") or "").upper()
+    ticker = str(raw.get("underlying_symbol") or raw.get("underlyingSymbol") or raw.get("ticker") or "").upper()
     option_type = str(raw.get("option_type") or raw.get("optionType") or "").upper()
-    strike = _num(raw.get("strike_price") or raw.get("strikePrice") or raw.get("strike"))
-    expiration = str(raw.get("option_expire_date") or raw.get("expiration") or raw.get("expire_date") or "")[:10]
+    strike = _num(
+        raw.get("strike_price")
+        or raw.get("strikePrice")
+        or raw.get("strike")
+        or raw.get("option_exercise_price")
+        or raw.get("optionExercisePrice")
+    )
+    expiration = str(
+        raw.get("option_expire_date")
+        or raw.get("optionExpireDate")
+        or raw.get("expiration")
+        or raw.get("expire_date")
+        or ""
+    )[:10]
+    if not ticker and symbol and _parse_occ(symbol) is None and symbol.isalpha():
+        ticker = symbol.upper()
     if not ticker or not option_type or strike is None or len(expiration) != 10:
         parsed = _parse_occ(symbol)
         if parsed is None:
             if qty:
+                free = _leg_free(raw)
+                if free is None:
+                    free = _num(raw.get("available_quantity") or raw.get("availableQuantity"))
                 return {
                     "ticker": ticker or symbol or "UNKNOWN",
                     "option_type": option_type or "",
                     "strike": strike,
                     "expiration": expiration,
                     "qty": int(qty),
+                    "free_qty": float(qty if free is None else free),
                     "symbol": symbol,
                 }
             return None
         ticker, expiration, option_type, strike = parsed
+    free = _leg_free(raw)
+    if free is None:
+        free = _num(raw.get("available_quantity") or raw.get("availableQuantity"))
     return {
         "ticker": ticker,
         "option_type": "CALL" if option_type.startswith("C") else "PUT",
         "strike": float(strike),
         "expiration": expiration,
         "qty": int(qty or 0),
+        "free_qty": float(qty or 0) if free is None else float(free),
         "symbol": symbol,
     }
 
@@ -454,11 +517,27 @@ def _order(raw: dict) -> dict | None:
     status = str(raw.get("status") or raw.get("order_status") or "WORKING").upper()
     filled = _num(raw.get("filled_quantity") or raw.get("filled_qty") or raw.get("filledQuantity")) or 0
     avg = _num(raw.get("avg_price") or raw.get("avgPrice") or raw.get("filled_price") or raw.get("fill_price"))
+    symbol = str(raw.get("symbol") or raw.get("option_symbol") or "")
+    parsed = _parse_occ(symbol)
+    ticker = str(raw.get("underlying_symbol") or raw.get("ticker") or "").upper()
+    expiration = str(raw.get("option_expire_date") or raw.get("expiration") or "")[:10]
+    option_type = str(raw.get("option_type") or raw.get("optionType") or "").upper()
+    strike = _num(raw.get("strike_price") or raw.get("strikePrice") or raw.get("strike") or raw.get("option_exercise_price"))
+    if parsed is not None:
+        ticker, expiration, option_type, strike = parsed
+    elif not ticker and symbol.isalpha():
+        ticker = symbol.upper()
     return {
         "client_order_id": client_order_id,
         "status": status,
         "filled_qty": filled,
         "avg_price": avg,
+        "order_type": str(raw.get("order_type") or raw.get("orderType") or ""),
+        "side": str(raw.get("side") or ""),
+        "ticker": ticker,
+        "expiration": expiration,
+        "option_type": option_type,
+        "strike": strike,
     }
 
 
