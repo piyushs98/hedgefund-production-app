@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import session_clock
-from webull_exec.broker import AccountSuffixError, BrokerError, _position, choose_account
+from webull_exec.broker import AccountSuffixError, BrokerError, _position, choose_account, parse_positions
 from webull_exec.clock import entry_block
 from webull_exec.envfile import read_mode, set_mode_off
 from webull_exec.kill import flatten, shutdown
@@ -33,7 +33,7 @@ from webull_exec.notify import Notifier
 from webull_exec.orders import entry_with_stop
 from webull_exec.paper import PaperOpen
 from webull_exec.store import Store
-from webull_exec.engine import Engine
+from webull_exec.engine import Engine, reconcile
 
 ROOT = Path(__file__).resolve().parents[1]
 BANNED = {
@@ -1000,6 +1000,201 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(parsed["expiration"], "2026-12-04")
         self.assertEqual(parsed["qty"], 1)
         self.assertEqual(parsed["free_qty"], 0.0)
+
+    def test_leg_identity_matches_each_spy_contract(self):
+        """Dec 1 cash-account shape: the call, strike, and expiry are on the leg."""
+        held = {
+            "cost": "287.00",
+            "cost_price": "2.87",
+            "currency": "USD",
+            "instrument_type": "OPTION",
+            "last_price": "3.16",
+            "market_value": "316.00",
+            "option_strategy": "SINGLE",
+            "quantity": "1",
+            "symbol": "SPY",
+            "legs": [{
+                "symbol": "SPY",
+                "instrument_type": "OPTION",
+                "option_type": "CALL",
+                "option_exercise_price": "742",
+                "option_expire_date": "2026-12-04",
+                "option_contract_multiplier": "100",
+                "expiration_type": "PM",
+                "leg_id": "LEG-SPY-742C",
+                "last_price": "3.16",
+            }],
+        }
+        call = _position(held)
+        self.assertEqual(call["ticker"], "SPY")
+        self.assertEqual(call["option_type"], "CALL")
+        self.assertEqual(call["strike"], 742.0)
+        self.assertEqual(call["expiration"], "2026-12-04")
+        self.assertEqual(call["qty"], 1)
+        self.assertEqual(call["free_qty"], 1.0)
+        self.assertEqual(call["symbol"], "SPY")
+        self.assertEqual(call["contract_id"], "LEG-SPY-742C")
+
+        locked = _position({
+            "symbol": "SPY",
+            "quantity": "1",
+            "instrument_type": "OPTION",
+            "legs": [{
+                "symbol": "SPY",
+                "option_type": "CALL",
+                "option_exercise_price": "742",
+                "option_expire_date": "2026-12-04",
+                "quantity": "0",
+                "leg_id": "LEG-LOCKED",
+            }],
+        })
+        self.assertEqual(locked["qty"], 1)
+        self.assertEqual(locked["free_qty"], 0.0)
+        self.assertEqual(locked["strike"], 742.0)
+
+        put_row = {
+            "symbol": "SPY",
+            "quantity": "2",
+            "instrument_type": "OPTION",
+            "option_strategy": "SINGLE",
+            "legs": [{
+                "symbol": "SPY",
+                "instrument_type": "OPTION",
+                "option_type": "PUT",
+                "option_exercise_price": "500",
+                "option_expire_date": "2026-12-04",
+                "leg_id": "LEG-SPY-500P",
+            }],
+        }
+        put = _position(put_row)
+        self.assertEqual(
+            (put["ticker"], put["option_type"], put["strike"], put["expiration"], put["qty"], put["free_qty"]),
+            ("SPY", "PUT", 500.0, "2026-12-04", 2, 2.0),
+        )
+        rows = []
+        for raw in (put_row, held):
+            for parsed in parse_positions(raw):
+                if parsed["qty"] != 0:
+                    rows.append(parsed)
+        self.assertEqual(
+            [(row["option_type"], row["strike"], row["qty"]) for row in rows],
+            [("PUT", 500.0, 2), ("CALL", 742.0, 1)],
+        )
+
+        combined = parse_positions({
+            "symbol": "SPY",
+            "quantity": "1",
+            "instrument_type": "OPTION",
+            "legs": [
+                {
+                    "symbol": "SPY",
+                    "option_type": "CALL",
+                    "option_exercise_price": "742",
+                    "option_expire_date": "2026-12-04",
+                    "quantity": "1",
+                    "leg_id": "LEG-SPY-742C",
+                },
+                {
+                    "symbol": "SPY",
+                    "option_type": "PUT",
+                    "option_exercise_price": "500",
+                    "option_expire_date": "2026-12-04",
+                    "quantity": "2",
+                    "leg_id": "LEG-SPY-500P",
+                },
+            ],
+        })
+        self.assertEqual(
+            [(row["option_type"], row["strike"], row["qty"], row["free_qty"]) for row in combined],
+            [("CALL", 742.0, 1, 1.0), ("PUT", 500.0, 2, 2.0)],
+        )
+
+        occ = _position({"symbol": "SPY261204C00742000", "quantity": "1"})
+        self.assertEqual(occ["ticker"], "SPY")
+        self.assertEqual(occ["option_type"], "CALL")
+        self.assertEqual(occ["strike"], 742.0)
+        self.assertEqual(occ["expiration"], "2026-12-04")
+        self.assertEqual(occ["qty"], 1)
+
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "drill_stop_20261202",
+            ROOT / "tools" / "drill_stop_20261202.py",
+        )
+        drill = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drill)
+
+        self.broker.holdings = [put, call]
+        held_contract = drill.find_held(self.broker.positions())
+        self.assertEqual(held_contract["option_type"], "CALL")
+        self.assertEqual(held_contract["strike"], 742.0)
+        self.assertEqual(held_contract["expiration"], "2026-12-04")
+        self.assertEqual(held_contract["qty"], 1)
+
+        call_row = {
+            "ticker": "SPY",
+            "option_type": "CALL",
+            "strike": 742.0,
+            "expiration": "2026-12-04",
+        }
+        put_intent = {
+            "ticker": "SPY",
+            "option_type": "PUT",
+            "strike": 500.0,
+            "expiration": "2026-12-04",
+        }
+        self.assertEqual(self.engine._free_qty(call_row), 1.0)
+        self.assertEqual(self.engine._free_qty(put_intent), 2.0)
+
+        stamp = ct(self.day, 8, 0).astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        self.store.upsert_intent({
+            "trade_id": "t742",
+            "ticker": "SPY",
+            "option_type": "CALL",
+            "strike": 742.0,
+            "expiration": "2026-12-04",
+            "state": "protected",
+            "combo": 0,
+            "repriced": 0,
+            "submitted_at": stamp,
+        })
+        problems = reconcile(
+            self.store.open_intents(),
+            self.broker.positions(),
+            [],
+            ct(self.day, 10, 0),
+        )
+        self.assertTrue(any("PUT" in item and "500" in item and "without a book row" in item for item in problems))
+        self.assertFalse(any("742" in item and "without a book row" in item for item in problems))
+        self.assertFalse(any("t742" in item for item in problems))
+
+        self.engine.boot(ct(self.day, 9, 0))
+        boot_sells = [
+            order[0][0]
+            for order in self.broker.placed
+            if order[0][0]["side"] == "SELL"
+        ]
+        boot_strikes = sorted(float(order["legs"][0]["strike_price"]) for order in boot_sells)
+        self.assertEqual(boot_strikes, [500.0, 742.0])
+        self.assertEqual(
+            sorted(order["legs"][0]["option_type"] for order in boot_sells),
+            ["CALL", "PUT"],
+        )
+
+        killer = FakeBroker()
+        killer.holdings = [dict(put), dict(call)]
+        killer.bid = 1.25
+        flatten(killer, self.store, ct(self.day, 10, 0))
+        kill_sells = [
+            order[0][0]
+            for order in killer.placed
+            if order[0][0]["side"] == "SELL"
+        ]
+        self.assertEqual(
+            sorted(float(order["legs"][0]["strike_price"]) for order in kill_sells),
+            [500.0, 742.0],
+        )
 
     def test_price_gap_does_not_send(self):
         self.assertEqual(entry_limit_price(2.65, 2.70), ("2.75", None))

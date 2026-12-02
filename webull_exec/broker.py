@@ -257,9 +257,9 @@ class SdkBroker:
         for raw in _as_list(_body(response)):
             if not isinstance(raw, dict):
                 continue
-            parsed = _position(raw)
-            if parsed is not None and parsed["qty"] != 0:
-                out.append(parsed)
+            for parsed in parse_positions(raw):
+                if parsed is not None and parsed["qty"] != 0:
+                    out.append(parsed)
         return out
 
     def open_orders(self) -> list[dict]:
@@ -452,7 +452,155 @@ def _leg_free(raw: dict) -> float | None:
     return total if seen else None
 
 
+def _explicit_qty(raw: dict):
+    """A quantity key that is present, including 0. None when the key is absent."""
+    if "quantity" in raw:
+        return _num(raw.get("quantity"))
+    if "qty" in raw:
+        return _num(raw.get("qty"))
+    return None
+
+
+def _held_qty(raw: dict):
+    for key in ("quantity", "qty", "position", "position_qty"):
+        if key not in raw:
+            continue
+        number = _num(raw.get(key))
+        if number is not None:
+            return number
+    return None
+
+
+def _available_qty(raw: dict):
+    if "available_quantity" in raw:
+        return _num(raw.get("available_quantity"))
+    if "availableQuantity" in raw:
+        return _num(raw.get("availableQuantity"))
+    return None
+
+
+def _contract_id(raw: dict) -> str:
+    for key in ("leg_id", "legId", "contract_id", "contractId", "instrument_id", "instrumentId"):
+        value = raw.get(key)
+        if value not in (None, ""):
+            return str(value)
+    return ""
+
+
+def _option_fields(node: dict, parent_symbol: str = "") -> dict | None:
+    """Ticker, side, strike, and expiry. None unless the node is one option."""
+    symbol = str(node.get("symbol") or node.get("option_symbol") or "")
+    ticker = str(
+        node.get("underlying_symbol") or node.get("underlyingSymbol") or node.get("ticker") or ""
+    ).upper()
+    option_type = str(node.get("option_type") or node.get("optionType") or "").upper()
+    strike = _num(
+        node.get("strike_price")
+        or node.get("strikePrice")
+        or node.get("strike")
+        or node.get("option_exercise_price")
+        or node.get("optionExercisePrice")
+    )
+    expiration = str(
+        node.get("option_expire_date")
+        or node.get("optionExpireDate")
+        or node.get("expiration")
+        or node.get("expire_date")
+        or ""
+    )[:10]
+    if not ticker and symbol and _parse_occ(symbol) is None and symbol.isalpha():
+        ticker = symbol.upper()
+    if not ticker and parent_symbol and _parse_occ(parent_symbol) is None and parent_symbol.isalpha():
+        ticker = parent_symbol.upper()
+    if not ticker or not option_type or strike is None or len(expiration) != 10:
+        parsed = _parse_occ(symbol) or _parse_occ(parent_symbol)
+        if parsed is None:
+            return None
+        ticker, expiration, option_type, strike = parsed
+    side = str(option_type).upper()
+    if side.startswith("C"):
+        side = "CALL"
+    elif side.startswith("P"):
+        side = "PUT"
+    else:
+        return None
+    if not ticker:
+        return None
+    return {
+        "ticker": ticker,
+        "option_type": side,
+        "strike": float(strike),
+        "expiration": expiration,
+        "symbol": symbol or parent_symbol,
+    }
+
+
+def _positions_from_option_legs(raw: dict, option_legs: list[tuple]) -> list[dict]:
+    """One position per option leg.
+
+    One leg uses the position quantity as the size. A quantity key on that
+    leg, including 0, is the free quantity; a missing key is not zero.
+    Several legs each keep their own quantity. The position quantity is
+    not copied onto every leg.
+    """
+    parent_qty = _held_qty(raw)
+    single = len(option_legs) == 1
+    out = []
+    for leg, fields in option_legs:
+        leg_qty = _explicit_qty(leg)
+        if single:
+            size = parent_qty if parent_qty is not None else leg_qty
+            if size is None:
+                continue
+            if leg_qty is not None:
+                free = float(leg_qty)
+            else:
+                free = _available_qty(leg)
+                if free is None:
+                    free = _available_qty(raw)
+                if free is None:
+                    free = float(size)
+        else:
+            if leg_qty is None:
+                continue
+            size = leg_qty
+            free = float(leg_qty)
+        row = dict(fields)
+        row["qty"] = int(size)
+        row["free_qty"] = float(free)
+        contract_id = _contract_id(leg)
+        if contract_id:
+            row["contract_id"] = contract_id
+        out.append(row)
+    return out
+
+
+def parse_positions(raw: dict) -> list[dict]:
+    """Fully identified option positions. One row may hold several legs."""
+    if not isinstance(raw, dict):
+        return []
+    legs = raw.get("legs")
+    option_legs = []
+    if isinstance(legs, list):
+        parent_symbol = str(raw.get("symbol") or raw.get("option_symbol") or "")
+        for leg in legs:
+            if not isinstance(leg, dict):
+                continue
+            fields = _option_fields(leg, parent_symbol)
+            if fields is not None:
+                option_legs.append((leg, fields))
+    if option_legs:
+        return _positions_from_option_legs(raw, option_legs)
+    one = _position_top(raw)
+    return [] if one is None else [one]
+
+
 def _position(raw: dict) -> dict | None:
+    rows = parse_positions(raw)
+    return rows[0] if rows else None
+
+
+def _position_top(raw: dict) -> dict | None:
     symbol = str(raw.get("symbol") or raw.get("option_symbol") or "")
     qty = _num(raw.get("quantity") or raw.get("qty") or raw.get("position"))
     if qty is None:
