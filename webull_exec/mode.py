@@ -18,6 +18,18 @@ def live_armed() -> bool:
     return (os.environ.get("LIVE_TRADING_ENABLED") or "").strip().lower() == "true"
 
 
+def live_mode() -> bool:
+    """EXECUTION_MODE=live or LIVE_TRADING_ENABLED=true."""
+    return execution_mode() == "live" or live_armed()
+
+
+def live_score_refused() -> bool:
+    """Live mode may not start with a score floor under the registered 80."""
+    from webull_exec.limits import LIVE_MIN_SCORE, min_score
+
+    return live_mode() and min_score() < LIVE_MIN_SCORE
+
+
 def orders_allowed() -> bool:
     mode = execution_mode()
     if mode == "sandbox":

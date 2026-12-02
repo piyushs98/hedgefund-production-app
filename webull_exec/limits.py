@@ -22,6 +22,8 @@ MAX_PREMIUM = 7.50
 DAILY_STOP_R = -3.0
 CUMULATIVE_LOSS = -1000.0
 START_EQUITY_DEFAULT = 10000.0
+MIN_SCORE_DEFAULT = 80
+LIVE_MIN_SCORE = 80
 RISK_PER_TRADE = 0.015
 CUMULATIVE_LOSS_FRACTION = 0.10
 REVIEW_FRACTION = 0.85
@@ -88,6 +90,27 @@ def entry_limit_price(paper_ask: float, webull_ask: float | None) -> tuple[str |
     if limit < ask:
         return None, "price_gap"
     return money(limit), None
+
+
+def min_score() -> float:
+    """EXECUTOR_MIN_SCORE. Blank, non-numeric, and non-positive fall back to 80."""
+    raw = (os.environ.get("EXECUTOR_MIN_SCORE") or "").strip()
+    if not raw:
+        return float(MIN_SCORE_DEFAULT)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(MIN_SCORE_DEFAULT)
+    if value <= 0:
+        return float(MIN_SCORE_DEFAULT)
+    return value
+
+
+def min_score_text() -> str:
+    value = min_score()
+    if abs(value - round(value)) < 1e-9:
+        return str(int(round(value)))
+    return f"{value:.1f}"
 
 
 def start_equity() -> float:

@@ -26,6 +26,8 @@ from webull_exec.limits import (
     equity_line,
     floor_level,
     entry_limit_price,
+    min_score,
+    min_score_text,
     money,
     review_level,
     stop_limit_price,
@@ -107,8 +109,17 @@ _MISS_TEXT = {
     "daily_stop": "daily stop",
     "paper_close": "paper close",
     "stop_hit": "stop hit",
-    "score": "score below 80",
 }
+
+
+def _miss_label(reason: str) -> str:
+    if reason == "score":
+        return f"score below {min_score_text()}"
+    return _MISS_TEXT.get(reason, reason)
+
+
+def _min_score_clause() -> str:
+    return f"min_score {min_score_text()}"
 
 
 def _contract(obj) -> str:
@@ -338,7 +349,7 @@ class Engine:
             return "expiry-day"
         if paper.ticker not in TICKERS:
             return "ticker"
-        if paper.entry_score is None or paper.entry_score < 80:
+        if paper.entry_score is None or paper.entry_score < min_score():
             return "score"
         if paper.entry_ask is None or paper.entry_ask <= 0 or paper.entry_ask > MAX_PREMIUM:
             return "premium"
@@ -397,7 +408,9 @@ class Engine:
             snap = self._option_quote(obj)
         bid, ask, quoted_at = self._yahoo_parts(obj)
         clause = _quote_clause(moment, bid, ask, quoted_at, snap)
-        self.notify.note(f"MISSED: {_contract(obj)} {_MISS_TEXT.get(reason, reason)} {clause}")
+        self.notify.note(
+            f"MISSED: {_contract(obj)} {_miss_label(reason)} {_min_score_clause()} {clause}"
+        )
 
     def _yahoo_parts(self, obj):
         trade_id = obj.trade_id if hasattr(obj, "trade_id") else (obj.get("trade_id") if isinstance(obj, dict) else None)
@@ -471,6 +484,7 @@ class Engine:
             bid, ask, quoted_at = self._yahoo_parts(paper)
             self.notify.note(
                 f"ORDER: {_contract(paper)} limit {limit} score {_score(paper.entry_score)} "
+                f"{_min_score_clause()} "
                 f"{_quote_clause(now, bid, ask, quoted_at, snap)}"
             )
             return

@@ -12,8 +12,8 @@ from webull_exec.broker import AccountSuffixError, SdkBroker, mask_id, scrub
 from webull_exec.clock import now_ct
 from webull_exec.engine import Engine
 from webull_exec.envfile import load_dotenv, read_mode
-from webull_exec.limits import equity_line
-from webull_exec.mode import orders_allowed, status_line
+from webull_exec.limits import equity_line, min_score_text
+from webull_exec.mode import live_score_refused, orders_allowed, status_line
 from webull_exec.notify import Notifier
 from webull_exec.paper import close_for, opens
 from webull_exec.store import Store
@@ -91,9 +91,22 @@ def main(argv: list[str] | None = None) -> None:
         halt = db_path.with_name("webull_exec.halt")
         notify = Notifier(store, drill=True, drill_log=db_path.with_name("drill-notify.log"))
         account_suffix = suffix
-    print("[webull] " + status_line() + " " + equity_line(store.cumulative_pnl()))
+    print(
+        "[webull] "
+        + status_line()
+        + " "
+        + equity_line(store.cumulative_pnl())
+        + f" min_score {min_score_text()}"
+    )
     while True:
         _refresh_mode(env_path)
+        if live_score_refused():
+            notify.critical(
+                "min-score",
+                f"EXECUTOR_MIN_SCORE {min_score_text()} is below 80; live mode refused",
+            )
+            time.sleep(60)
+            continue
         if store.killed() or not _should_connect(store, halt):
             notify.heartbeat()
             time.sleep(60)
@@ -130,6 +143,12 @@ def main(argv: list[str] | None = None) -> None:
         engine.boot(now_ct())
         while not store.killed():
             _refresh_mode(env_path)
+            if live_score_refused():
+                notify.critical(
+                    "min-score",
+                    f"EXECUTOR_MIN_SCORE {min_score_text()} is below 80; live mode refused",
+                )
+                break
             if (os.environ.get("EXECUTION_MODE") or "").strip().lower() == "live":
                 notify.critical("live-blocked", "live trading is not enabled for this build")
                 break

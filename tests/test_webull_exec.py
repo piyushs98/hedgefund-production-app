@@ -23,6 +23,8 @@ from webull_exec.limits import (
     entry_limit_price,
     equity_line,
     floor_level,
+    min_score,
+    min_score_text,
     review_level,
     start_equity,
     stop_limit_price,
@@ -228,9 +230,11 @@ class EngineCase(unittest.TestCase):
         self._old_mode = os.environ.get("EXECUTION_MODE")
         self._old_stop = os.environ.get("WEBULL_STOP_TYPE")
         self._old_equity = os.environ.get("EXECUTOR_START_EQUITY")
+        self._old_min_score = os.environ.get("EXECUTOR_MIN_SCORE")
         os.environ["EXECUTION_MODE"] = "sandbox"
         os.environ.pop("WEBULL_STOP_TYPE", None)
         os.environ.pop("EXECUTOR_START_EQUITY", None)
+        os.environ.pop("EXECUTOR_MIN_SCORE", None)
         self.addCleanup(self._restore_mode)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -266,6 +270,10 @@ class EngineCase(unittest.TestCase):
             os.environ.pop("EXECUTOR_START_EQUITY", None)
         else:
             os.environ["EXECUTOR_START_EQUITY"] = self._old_equity
+        if self._old_min_score is None:
+            os.environ.pop("EXECUTOR_MIN_SCORE", None)
+        else:
+            os.environ["EXECUTOR_MIN_SCORE"] = self._old_min_score
 
     def alerts(self):
         return [row["message"] for row in self.store.conn.execute("SELECT message FROM alerts")]
@@ -554,7 +562,7 @@ class EngineCase(unittest.TestCase):
         self.assertTrue(any("blocks new entries" in msg for msg in self.alerts()))
         self.assertTrue(any(
             line.endswith(
-                "MISSED: SPY 2026-12-18 CALL 500 daily stop "
+                "MISSED: SPY 2026-12-18 CALL 500 daily stop min_score 80 "
                 "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 0s"
             )
             for line in self.engine.notify.sent
@@ -741,7 +749,7 @@ class EngineCase(unittest.TestCase):
         sent = self.engine.notify.sent
         self.assertIn(
             "[WEBULL SANDBOX] ORDER: SPY 2026-12-18 CALL 500 limit 2.05 score 85 "
-            "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 0s",
+            "min_score 80 yahoo n/a/2.00 age n/a webull 1.25/2.00 age 0s",
             sent,
         )
         self.assertIn("[WEBULL SANDBOX] FILLED: SPY 2026-12-18 CALL 500 fill 2.05 in 0s", sent)
@@ -811,8 +819,32 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(
             [line for line in self.engine.notify.sent if "after 13:45" in line],
             ["[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 after 13:45 "
-             "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 13500s"],
+             "min_score 80 yahoo n/a/2.00 age n/a webull 1.25/2.00 age 13500s"],
         )
+
+    def test_min_score_defaults_to_80_and_sandbox_70_follows(self):
+        self.assertEqual(min_score(), 80)
+        self.assertEqual(min_score_text(), "80")
+        os.environ["EXECUTOR_MIN_SCORE"] = "nope"
+        self.assertEqual(min_score(), 80)
+        os.environ["EXECUTOR_MIN_SCORE"] = "0"
+        self.assertEqual(min_score(), 80)
+        os.environ["EXECUTOR_MIN_SCORE"] = "70"
+        self.assertEqual(min_score(), 70.0)
+        self.assertEqual(min_score_text(), "70")
+        self.engine.boot(ct(self.day, 9, 0))
+        self.broker.autofill = True
+        self.paper.append(paper(trade_id="ok70", entry_score=70))
+        self.paper.append(paper(trade_id="low69", entry_score=69))
+        self.engine.tick(ct(self.day, 10, 0))
+        sent = "\n".join(self.engine.notify.sent)
+        self.assertIn(
+            "ORDER: SPY 2026-12-18 CALL 500 limit 2.05 score 70 min_score 70 ",
+            sent,
+        )
+        self.assertIn("MISSED: SPY 2026-12-18 CALL 500 score below 70 min_score 70 ", sent)
+        self.assertEqual(self.store.intent("low69")["miss_reason"], "score")
+        self.assertNotEqual(self.store.intent("ok70")["state"], "miss")
 
     def test_unfilled_90s_line(self):
         self.engine.boot(ct(self.day, 9, 0))
@@ -821,7 +853,7 @@ class EngineCase(unittest.TestCase):
         self.engine.tick(ct(self.day, 10, 1, 30))
         self.assertIn(
             "[WEBULL SANDBOX] MISSED: SPY 2026-12-18 CALL 500 unfilled 90 s "
-            "yahoo n/a/2.00 age n/a webull 1.25/2.00 age 90s",
+            "min_score 80 yahoo n/a/2.00 age n/a webull 1.25/2.00 age 90s",
             self.engine.notify.sent,
         )
 
@@ -1216,6 +1248,91 @@ class AccountChoice(unittest.TestCase):
                 self.assertFalse(prod_db.exists())
             else:
                 self.assertEqual((prod_db.stat().st_mtime_ns, prod_db.stat().st_size), db_sig)
+
+    def _boot_once(self, *, mode: str, armed: str, score: str):
+        import webull_exec.__main__ as entry
+
+        connected = []
+
+        class FakeBroker:
+            def __init__(self, app_key, app_secret, *, sandbox=True, account_suffix=None):
+                self.account_id = ""
+
+            def connect(self):
+                connected.append("connect")
+                raise AssertionError("connected")
+
+        class Slept(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / "drill.env"
+            db_path = root / "drill.db"
+            lines = [
+                f"EXECUTION_MODE={mode}",
+                f"EXECUTOR_MIN_SCORE={score}",
+                "WEBULL_SANDBOX_APP_KEY=drill",
+                "WEBULL_SANDBOX_APP_SECRET=drill",
+            ]
+            if armed:
+                lines.append("LIVE_TRADING_ENABLED=true")
+            env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            saved = dict(os.environ)
+            os.environ["EXECUTION_MODE"] = mode
+            os.environ["EXECUTOR_MIN_SCORE"] = score
+            os.environ["WEBULL_SANDBOX_APP_KEY"] = "drill"
+            os.environ["WEBULL_SANDBOX_APP_SECRET"] = "drill"
+            os.environ["DISCORD_WEBHOOK"] = ""
+            os.environ["WEBULL_HEARTBEAT_URL"] = ""
+            if armed:
+                os.environ["LIVE_TRADING_ENABLED"] = "true"
+            else:
+                os.environ.pop("LIVE_TRADING_ENABLED", None)
+            real_broker = entry.SdkBroker
+            real_sleep = entry.time.sleep
+            entry.SdkBroker = FakeBroker
+
+            def _sleep(*_args, **_kwargs):
+                raise Slept()
+
+            entry.time.sleep = _sleep
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    with self.assertRaises(Slept):
+                        entry.main([
+                            "--account-suffix", "3I9A",
+                            "--env-file", str(env_path),
+                            "--db", str(db_path),
+                        ])
+            finally:
+                entry.SdkBroker = real_broker
+                entry.time.sleep = real_sleep
+                os.environ.clear()
+                os.environ.update(saved)
+            store = Store(db_path)
+            try:
+                alerts = [row[0] for row in store.conn.execute("SELECT message FROM alerts")]
+            finally:
+                store.conn.close()
+        return connected, buf.getvalue(), alerts
+
+    def test_live_mode_refuses_to_start_below_80(self):
+        for mode, armed in (("live", ""), ("sandbox", "true"), ("live", "true")):
+            connected, text, alerts = self._boot_once(mode=mode, armed=armed, score="70")
+            self.assertEqual(connected, [], mode)
+            self.assertIn("min_score 70", text)
+            self.assertTrue(
+                any("EXECUTOR_MIN_SCORE 70 is below 80; live mode refused" in msg for msg in alerts),
+                alerts,
+            )
+            self.assertNotIn("connected account", text)
+        connected, text, alerts = self._boot_once(mode="live", armed="true", score="80")
+        self.assertEqual(connected, [])
+        self.assertIn("min_score 80", text)
+        self.assertTrue(any("live trading is not enabled for this build" in msg for msg in alerts))
+        self.assertFalse(any("below 80" in msg for msg in alerts))
 
     def test_launchd_job_passes_no_suffix(self):
         script = (ROOT / "run_webull_exec.sh").read_text(encoding="utf-8")
