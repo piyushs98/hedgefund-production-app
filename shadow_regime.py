@@ -914,6 +914,8 @@ def ensure_regime_schema(db_path) -> None:
             )
             """
         )
+        _ensure_column(conn, "regime_reference", "vix1d_daily_open", "REAL")
+        _ensure_column(conn, "regime_reference", "vix1d_open_attempted_at", "TEXT")
         conn.commit()
     finally:
         conn.close()
@@ -1057,42 +1059,44 @@ def _yahoo_live() -> bool:
 
 def _yahoo_history(symbol, *, period=None, interval, start=None, end=None):
     import yf_client
-    if not _yahoo_live():
-        yf_client.ticker(symbol)
-    ticker = yf_client.ticker(symbol)
-    kwargs = {
-        "interval": interval,
-        "auto_adjust": False,
-        "prepost": False,
-        "actions": False,
-        "repair": False,
-        "timeout": CALL_TIMEOUT_S,
-        "raise_errors": True,
-    }
-    if start is not None:
-        kwargs["start"] = start
-        kwargs["end"] = end
-    else:
-        kwargs["period"] = period or "1d"
-    return ticker.history(**kwargs)
+    with yf_client.shadow_scope():
+        if not _yahoo_live():
+            yf_client.ticker(symbol)
+        ticker = yf_client.ticker(symbol)
+        kwargs = {
+            "interval": interval,
+            "auto_adjust": False,
+            "prepost": False,
+            "actions": False,
+            "repair": False,
+            "timeout": CALL_TIMEOUT_S,
+            "raise_errors": True,
+        }
+        if start is not None:
+            kwargs["start"] = start
+            kwargs["end"] = end
+        else:
+            kwargs["period"] = period or "1d"
+        return ticker.history(**kwargs)
 
 
 def _yahoo_breadth(symbols):
     """One spark request for the whole universe. Not ten chart calls."""
     import yf_client
-    if not _yahoo_live():
-        yf_client.ticker("BREADTH")
-    ticker = yf_client.ticker("SPY")
-    response = ticker._data.get(
-        url=SPARK_URL,
-        params={
-            "symbols": ",".join(symbols),
-            "range": "1d",
-            "interval": "1m",
-        },
-        timeout=CALL_TIMEOUT_S,
-    )
-    return response.json()
+    with yf_client.shadow_scope():
+        if not _yahoo_live():
+            yf_client.ticker("BREADTH")
+        ticker = yf_client.ticker("SPY")
+        response = ticker._data.get(
+            url=SPARK_URL,
+            params={
+                "symbols": ",".join(symbols),
+                "range": "1d",
+                "interval": "1m",
+            },
+            timeout=CALL_TIMEOUT_S,
+        )
+        return response.json()
 
 
 def _coerce_quotes(raw, now):
@@ -1238,6 +1242,7 @@ def _mark_full_scan_work(now, db_path, fetch) -> None:
             atr=atr,
             prior_close=prior,
         )
+        mark = apply_vix1d_daily_open(mark, moment, db_path)
         health = payload.get("health") or []
         _store_scan(db_path, mark, health, moment)
     except Exception as exc:
@@ -1641,30 +1646,157 @@ def write_day_label(
         conn.close()
 
 
-def _vix1d_open_for(day, db_path):
-    session = day.isoformat() if isinstance(day, date) else str(day)
+def _read_vix1d_daily(day: str, db_path):
+    """Stored daily open and whether today's attempt already happened."""
     conn = _connect_ro(db_path, timeout=1.0)
     if conn is None:
-        return None
+        return None, False
     try:
-        if not _has_table(conn, "regime_marks"):
-            return None
+        if not _has_table(conn, "regime_reference"):
+            return None, False
         row = conn.execute(
             """
-            SELECT vix1d_open FROM regime_marks
-            WHERE session_date=? AND vix1d_open IS NOT NULL
-            ORDER BY scanned_at ASC, id ASC
-            LIMIT 1
+            SELECT vix1d_daily_open, vix1d_open_attempted_at
+            FROM regime_reference WHERE session_date=?
             """,
-            (session,),
+            (day,),
         ).fetchone()
     except sqlite3.Error:
-        return None
+        return None, False
     finally:
         conn.close()
     if row is None:
+        return None, False
+    return _float_or_none(row["vix1d_daily_open"]), row["vix1d_open_attempted_at"] is not None
+
+
+def _save_vix1d_daily(day: str, value, moment, db_path) -> None:
+    ensure_regime_schema(db_path)
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO regime_reference (
+                session_date, prior_close, atr_14, attempted_at,
+                vix1d_daily_open, vix1d_open_attempted_at
+            ) VALUES (?, NULL, NULL, NULL, ?, ?)
+            ON CONFLICT(session_date) DO UPDATE SET
+                vix1d_daily_open=excluded.vix1d_daily_open,
+                vix1d_open_attempted_at=excluded.vix1d_open_attempted_at
+            """,
+            (day, _float_or_none(value), _utc_iso(moment)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _fetch_vix1d_daily(day: date):
+    """Yahoo's daily Open for ^VIX1D. The 1-minute series often starts later."""
+    end = day + timedelta(days=1)
+    frame = _yahoo_history(
+        "^VIX1D",
+        interval="1d",
+        start=day.isoformat(),
+        end=end.isoformat(),
+    )
+    match = [item for item in daily_bars_from_frame(frame) if item[0] == day]
+    if not match:
         return None
-    return _float_or_none(row["vix1d_open"])
+    return match[-1][1]
+
+
+def _ensure_vix1d_daily_open(moment, db_path, fetch=None):
+    """One daily-open read per session. A missing open stays None."""
+    moment = _moment(moment)
+    day = _session_date(moment)
+    stored, attempted = _read_vix1d_daily(day, db_path)
+    if stored is not None:
+        return stored
+    if attempted:
+        return None
+    paused = False
+    try:
+        import yf_client
+        paused = bool(yf_client.shadow_yahoo_paused())
+    except Exception:
+        paused = False
+    if fetch is None and (_under_test() or paused):
+        if paused and not _under_test():
+            _save_vix1d_daily(day, None, moment, db_path)
+        return None
+    value = None
+    error = None
+    try:
+        raw = (fetch or _fetch_vix1d_daily)(date.fromisoformat(day))
+        value = _float_or_none(raw)
+        if value is not None and value <= 0:
+            value = None
+    except Exception as exc:
+        error = type(exc).__name__
+        value = None
+        print(f"[Shadow] vix1d open failed: {error}")
+    try:
+        _save_vix1d_daily(day, value, moment, db_path)
+    except Exception as exc:
+        print(f"[Shadow] vix1d open failed: {type(exc).__name__}")
+    if value is None:
+        status, detail = "fail", error or "empty"
+    else:
+        status, detail = "ok", "bars=1"
+    _write_one_health(db_path, moment, "vix1d_daily", status, 1 if value is not None else 0, None, detail)
+    return value
+
+
+def apply_vix1d_daily_open(mark, moment, db_path, fetch=None):
+    """Fill vix1d_open from the daily bar when the 08:30 minute is absent.
+
+    A later 1-minute bar is not used. A missing daily open stays None.
+    """
+    try:
+        if not isinstance(mark, dict):
+            return mark
+        if mark.get("vix1d_open") is not None:
+            return mark
+        value = _ensure_vix1d_daily_open(moment, db_path, fetch=fetch)
+        if value is None:
+            return mark
+        mark["vix1d_open"] = value
+        level = _float_or_none(mark.get("vix1d"))
+        if level is not None:
+            mark["vix1d_change"] = level - value
+        return mark
+    except Exception as exc:
+        print(f"[Shadow] vix1d open failed: {type(exc).__name__}")
+        return mark
+
+
+def _vix1d_open_for(day, db_path):
+    session = day.isoformat() if isinstance(day, date) else str(day)
+    conn = _connect_ro(db_path, timeout=1.0)
+    found = None
+    if conn is not None:
+        try:
+            if _has_table(conn, "regime_marks"):
+                row = conn.execute(
+                    """
+                    SELECT vix1d_open FROM regime_marks
+                    WHERE session_date=? AND vix1d_open IS NOT NULL
+                    ORDER BY scanned_at ASC, id ASC
+                    LIMIT 1
+                    """,
+                    (session,),
+                ).fetchone()
+                if row is not None:
+                    found = _float_or_none(row["vix1d_open"])
+        except sqlite3.Error:
+            found = None
+        finally:
+            conn.close()
+    if found is not None:
+        return found
+    stored, _attempted = _read_vix1d_daily(session, db_path)
+    return stored
 
 
 def _fetch_close(day: date) -> dict | None:
@@ -1705,13 +1837,16 @@ def finish_day(day, now=None, db_path=None, fetch=None, timeout_s: float = CLOSE
             )
             if not isinstance(ohlc, dict):
                 ohlc = None
+        vix_open = _vix1d_open_for(session, db_path)
+        if vix_open is None and not _under_test():
+            vix_open = _ensure_vix1d_daily_open(moment, db_path)
         write_day_label(
             session,
             open_=None if ohlc is None else ohlc.get("open"),
             high=None if ohlc is None else ohlc.get("high"),
             low=None if ohlc is None else ohlc.get("low"),
             close=None if ohlc is None else ohlc.get("close"),
-            vix1d_open=_vix1d_open_for(session, db_path),
+            vix1d_open=vix_open,
             db_path=db_path,
         )
         if attempted:

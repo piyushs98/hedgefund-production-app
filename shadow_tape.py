@@ -3,20 +3,23 @@
 Nothing here changes a score, the gate, a size, or an exit. A missing
 number stays NULL. A failure is logged and swallowed.
 
-Yahoo budget for one regular session, before the extra calls:
-  regime marks already use 13 full scans x 4, plus one daily ATR read
-  and one closing daily bar: 54 calls.
-  D reads the chain that scan already fetched: 0 extra calls.
+Yahoo budget for one regular session:
+  regime marks use 13 full scans x 4, plus one daily ATR read and one
+  closing daily bar: 54 calls.
+  One ^VIX1D daily open and one 13-week T-bill (^IRX): 2 calls.
+  A quiet day with no paper fill is 56 calls.
+  D, including scores 65–69, reads the chain already fetched: 0 calls.
   C asks for one single-contract quote at +15, +30, +60 minutes and at
   14:45 CT. +15 and +30 stay due from one minute before the target until
-  the cash close (15:00 CT, 12:00 CT on an early close), so a 5-minute
-  pass that misses a two-minute slot still fills them. A target at or
+  the cash close (15:00 CT, 12:00 CT on an early close). A target at or
   after the close is left NULL. +60 and 14:45 keep their own windows.
-  That is at most 4 calls per close. Eight closes are 32 calls.
-  54 + 32 = 86, under the 150/day cap.
-  Thirty closes (the per-ticker entry cap across the book) would be
-  120 extra calls and would pass 150. Those calls stop at the cap.
-  D is already at zero, so the cap reduces C first only after that.
+  That is at most 4 calls per close.
+  A delta-adjusted fill reads one 1-minute history per ticker that
+  fills, at most 10 calls, and reuses that cache for the exit.
+  Thirty closes are 120 calls. 56 + 10 + 120 = 186, under the 200 cap.
+  The cap stops the next calls after that.
+  A live Yahoo 429 or crumb error pauses every shadow Yahoo call for
+  the rest of the Chicago day. Live calls are not paused.
 """
 
 from __future__ import annotations
@@ -33,13 +36,20 @@ from datetime import date, datetime, time as wall_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 CT = ZoneInfo("America/Chicago")
-DAILY_CAP = 150
+DAILY_CAP = 200
 REGIME_CALLS = 13 * 4 + 2
+VIX1D_DAILY_CALLS = 1
+RATE_CALLS = 1
+BAR_CALLS = 10
 POST_EXIT_PER_CLOSE = 4
 BLOCKED_CALLS = 0
 PER_SCAN_CAP = 5
 PER_DAY_CAP = 15
 SCORE_FLOOR = 70.0
+NEAR_MISS_FLOOR = 65.0
+QUIET_CALLS = REGIME_CALLS + VIX1D_DAILY_CALLS + RATE_CALLS
+FULL_CALLS = QUIET_CALLS + BAR_CALLS + 30 * POST_EXIT_PER_CLOSE
+FIXED_RATE = 0.045
 BACKUP_KEEP_DAYS = 30
 BACKUP_TIMEOUT_S = 8.0
 TAPE_TIMEOUT_S = 8.0
@@ -47,6 +57,8 @@ YAHOO_SHADOW = "yahoo_shadow"
 
 _guard = threading.Lock()
 _running = False
+_bar_lock = threading.Lock()
+_bar_cache: dict[tuple[str, str], list] = {}
 
 
 def _under_test() -> bool:
@@ -239,11 +251,54 @@ def ensure_schema(db_path=None) -> None:
                 session_date TEXT PRIMARY KEY,
                 calls INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS shadow_rate (
+                session_date TEXT PRIMARY KEY,
+                rate REAL,
+                source TEXT
+            );
+            CREATE TABLE IF NOT EXISTS shadow_underlying_path (
+                id INTEGER PRIMARY KEY,
+                session_date TEXT,
+                trade_id TEXT,
+                ticker TEXT,
+                marked_at TEXT,
+                spot REAL,
+                option_bid REAL,
+                option_mid REAL,
+                UNIQUE (trade_id, marked_at)
+            );
             """
         )
+        for column, decl in (
+            ("spot", "REAL"),
+            ("est_real_price", "REAL"),
+            ("delta", "REAL"),
+            ("gamma", "REAL"),
+            ("theta", "REAL"),
+            ("vega", "REAL"),
+            ("rate", "REAL"),
+            ("rate_source", "TEXT"),
+            ("rs_pct", "REAL"),
+            ("rs_matches", "INTEGER"),
+        ):
+            _ensure_column(conn, "shadow_entry_detail", column, decl)
+        for column, decl in (
+            ("spot", "REAL"),
+            ("est_real_price", "REAL"),
+            ("delta", "REAL"),
+        ):
+            _ensure_column(conn, "shadow_exit_detail", column, decl)
+        for column in ("mins_15", "mins_30", "mins_60"):
+            _ensure_column(conn, "shadow_post_exit", column, "REAL")
         conn.commit()
     finally:
         conn.close()
+
+
+def _ensure_column(conn, table: str, column: str, decl: str) -> None:
+    have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in have:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
 def components_from_card(card) -> dict:
@@ -281,15 +336,10 @@ def components_from_card(card) -> dict:
     }
 
 
-def _quote_age(row: dict, now) -> float | None:
-    for key in ("quote_age_s", "quote_age", "quoteAge"):
-        if key in row:
-            number = _float(row.get(key))
-            if number is not None and number >= 0:
-                return number
-    if now is None:
+def _quote_moment(row: dict):
+    """Timestamp on the option quote. A missing field stays None."""
+    if not isinstance(row, dict):
         return None
-    moment = _moment(now)
     for key in ("lastTradeDate", "quoteTime", "quote_time"):
         if key not in row:
             continue
@@ -303,17 +353,34 @@ def _quote_age(row: dict, now) -> float | None:
             text = str(raw).strip()
             for fmt in ("%Y-%m-%d %H:%M:%S%z", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ"):
                 try:
-                    parsed = datetime.strptime(text.replace("Z", "+0000") if fmt.endswith("%z") and text.endswith("Z") else text, fmt)
+                    parsed = datetime.strptime(
+                        text.replace("Z", "+0000") if fmt.endswith("%z") and text.endswith("Z") else text,
+                        fmt,
+                    )
                     break
                 except ValueError:
                     parsed = None
             if parsed is not None and parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-        if parsed is None:
-            continue
-        age = (moment - parsed.astimezone(timezone.utc)).total_seconds()
-        if age >= 0:
-            return age
+        if parsed is not None:
+            return parsed.astimezone(timezone.utc)
+    return None
+
+
+def _quote_age(row: dict, now) -> float | None:
+    for key in ("quote_age_s", "quote_age", "quoteAge"):
+        if key in row:
+            number = _float(row.get(key))
+            if number is not None and number >= 0:
+                return number
+    if now is None:
+        return None
+    parsed = _quote_moment(row)
+    if parsed is None:
+        return None
+    age = (_moment(now) - parsed).total_seconds()
+    if age >= 0:
+        return age
     return None
 
 
@@ -421,6 +488,299 @@ def _identity(trade: dict) -> dict:
     }
 
 
+def _shadow_paused() -> bool:
+    try:
+        import yf_client
+        return bool(yf_client.shadow_yahoo_paused())
+    except Exception:
+        return False
+
+
+def _store_rate(conn, session: str, rate: float, source: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO shadow_rate (session_date, rate, source) VALUES (?, ?, ?)
+        ON CONFLICT(session_date) DO UPDATE SET rate=excluded.rate, source=excluded.source
+        """,
+        (session, rate, source),
+    )
+
+
+def _load_rate(conn, session: str):
+    if not _has(conn, "shadow_rate"):
+        return None
+    row = conn.execute(
+        "SELECT rate, source FROM shadow_rate WHERE session_date=?",
+        (session,),
+    ).fetchone()
+    if row is None:
+        return None
+    rate = _float(row["rate"])
+    if rate is None:
+        return None
+    return rate, row["source"] or "fixed"
+
+
+def _count_shadow_call(conn, moment, slot: str, status: str = "ok", detail: str = "") -> None:
+    try:
+        import shadow_news
+        if not _has(conn, "source_health"):
+            _ensure_health(conn)
+        shadow_news._record_health(
+            conn,
+            source=YAHOO_SHADOW,
+            status=status,
+            rows_new=1 if status == "ok" else 0,
+            latency_ms=None,
+            fetched_at=_utc_iso(moment),
+            detail=(detail or slot)[:240],
+            slot=slot,
+        )
+    except Exception as exc:
+        print(f"[Shadow] yahoo count failed: {type(exc).__name__}")
+
+
+def _fetch_irx():
+    import yf_client
+    with yf_client.shadow_scope():
+        frame = yf_client.ticker("^IRX").history(
+            period="10d",
+            interval="1d",
+            auto_adjust=False,
+            prepost=False,
+            timeout=2,
+        )
+    import shadow_regime
+    bars = shadow_regime.daily_bars_from_frame(frame)
+    if not bars:
+        return None
+    close = _float(bars[-1][4])
+    if close is None or close <= 0:
+        return None
+    return close / 100.0
+
+
+def _fetch_bars(ticker: str):
+    import yf_client
+    import shadow_regime
+    with yf_client.shadow_scope():
+        frame = yf_client.ticker(ticker).history(
+            period="1d",
+            interval="1m",
+            auto_adjust=False,
+            prepost=False,
+            timeout=2,
+        )
+    return shadow_regime.bars_from_frame(frame)
+
+
+def _bars_for(ticker: str, moment, conn):
+    name = str(ticker or "").upper()
+    if not name:
+        return None
+    key = (_session_date(moment), name)
+    with _bar_lock:
+        if key in _bar_cache:
+            return _bar_cache[key]
+    if _under_test() or _shadow_paused():
+        return None
+    session = _session_date(moment)
+    if conn is not None and _room(conn, session) <= 0:
+        print("[Shadow] bars skipped: daily Yahoo cap")
+        return None
+    bars = None
+    error = None
+    try:
+        bars = _fetch_bars(name)
+    except Exception as exc:
+        error = type(exc).__name__
+        print(f"[Shadow] bars failed: {error}")
+        bars = None
+    stored = bars or []
+    if conn is not None:
+        _count_shadow_call(
+            conn,
+            moment,
+            "bars_1m",
+            "ok" if stored else "fail",
+            error or ("bars" if stored else "empty"),
+        )
+    with _bar_lock:
+        _bar_cache[key] = stored
+    return stored
+
+
+def _spy_move(conn, session: str, passed):
+    number = _float(passed)
+    if number is not None:
+        return number
+    if conn is None or not _has(conn, "regime_marks"):
+        return None
+    try:
+        row = conn.execute(
+            """
+            SELECT spy_move_pct FROM regime_marks
+            WHERE session_date=? AND spy_move_pct IS NOT NULL
+            ORDER BY scanned_at DESC LIMIT 1
+            """,
+            (session,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return _float(row["spy_move_pct"])
+
+
+def _dte_days(moment, expiration):
+    if not expiration:
+        return None
+    try:
+        expiry = date.fromisoformat(str(expiration)[:10])
+    except ValueError:
+        return None
+    return (expiry - _as_ct(_moment(moment)).date()).days
+
+
+def _resolve_rate(conn, moment, passed_rate, passed_source):
+    session = _session_date(moment)
+    given = _float(passed_rate)
+    if given is not None and passed_source:
+        source = str(passed_source)[:16]
+        _store_rate(conn, session, given, source)
+        return given, source
+    loaded = _load_rate(conn, session)
+    if loaded is not None:
+        return loaded
+    if _under_test() or _shadow_paused() or _room(conn, session) <= 0:
+        if not _under_test() and not _shadow_paused() and _room(conn, session) <= 0:
+            print("[Shadow] rate skipped: daily Yahoo cap")
+        _store_rate(conn, session, FIXED_RATE, "fixed")
+        return FIXED_RATE, "fixed"
+    rate = None
+    try:
+        rate = _fetch_irx()
+    except Exception as exc:
+        print(f"[Shadow] rate failed: {type(exc).__name__}")
+        rate = None
+    _count_shadow_call(conn, moment, "irx", "ok" if rate is not None else "fail", "irx")
+    if rate is None:
+        _store_rate(conn, session, FIXED_RATE, "fixed")
+        return FIXED_RATE, "fixed"
+    _store_rate(conn, session, rate, "tbill")
+    return rate, "tbill"
+
+
+def _entry_marks(
+    conn,
+    moment,
+    *,
+    ticker,
+    direction,
+    quote,
+    quality,
+    contract,
+    spot,
+    bars,
+    ticker_open,
+    spy_move_pct,
+    rate,
+    rate_source,
+):
+    import shadow_fill
+    marks = {
+        "spot": _positive(spot),
+        "est_real_price": None,
+        "delta": None,
+        "gamma": None,
+        "theta": None,
+        "vega": None,
+        "rate": None,
+        "rate_source": None,
+        "rs_pct": None,
+        "rs_matches": None,
+    }
+    try:
+        got_rate, source = _resolve_rate(conn, moment, rate, rate_source)
+        marks["rate"] = got_rate
+        marks["rate_source"] = source
+    except Exception as exc:
+        print(f"[Shadow] rate failed: {type(exc).__name__}")
+        got_rate, source = None, None
+    ident = _identity({"ticker": ticker, "direction": direction, **(contract or {})})
+    series = bars
+    quote_at = _quote_moment(quote if isinstance(quote, dict) else {})
+    if series is None and marks["spot"] is not None and quote_at is not None:
+        series = _bars_for(ident["ticker"] or ticker, moment, conn)
+    spot_then = shadow_fill.price_at(series, quote_at) if series is not None else None
+    dte = _dte_days(moment, ident["expiration"])
+    greeks = shadow_fill.black_scholes_greeks(
+        marks["spot"],
+        ident["strike"],
+        quality.get("iv"),
+        dte,
+        got_rate,
+        put=ident["direction"] == "PUT",
+    )
+    if greeks is not None:
+        marks["delta"] = greeks["delta"]
+        marks["gamma"] = greeks["gamma"]
+        marks["theta"] = greeks["theta"]
+        marks["vega"] = greeks["vega"]
+    marks["est_real_price"] = shadow_fill.est_real_price(
+        quality.get("ask"),
+        marks["delta"],
+        marks["spot"],
+        spot_then,
+    )
+    opened = _positive(ticker_open)
+    if opened is None and series:
+        opened = shadow_fill.session_open(series)
+    spy = _spy_move(conn, _session_date(moment), spy_move_pct)
+    rs, match = shadow_fill.relative_strength(
+        marks["spot"], opened, spy, ident["direction"]
+    )
+    marks["rs_pct"] = rs
+    marks["rs_matches"] = match
+    return marks
+
+
+def _exit_marks(conn, trade, raw, quality, options, moment):
+    import shadow_fill
+    ident = _identity(trade)
+    spot = None
+    if isinstance(options, dict):
+        spot = _positive(options.get("current_price"))
+    marks = {"spot": spot, "est_real_price": None, "delta": None}
+    try:
+        got_rate, _source = _resolve_rate(conn, moment, None, None)
+    except Exception as exc:
+        print(f"[Shadow] rate failed: {type(exc).__name__}")
+        got_rate = None
+    quote_at = _quote_moment(raw if isinstance(raw, dict) else {})
+    series = None
+    if spot is not None and quote_at is not None:
+        series = _bars_for(ident["ticker"], moment, conn)
+    spot_then = shadow_fill.price_at(series, quote_at) if series is not None else None
+    greeks = shadow_fill.black_scholes_greeks(
+        spot,
+        ident["strike"],
+        quality.get("iv"),
+        _dte_days(moment, ident["expiration"]),
+        got_rate,
+        put=ident["direction"] == "PUT",
+    )
+    delta = None if greeks is None else greeks["delta"]
+    marks["delta"] = delta
+    marks["est_real_price"] = shadow_fill.est_real_price(
+        quality.get("bid"),
+        delta,
+        spot,
+        spot_then,
+    )
+    return marks
+
+
 def note_entry(
     *,
     ticker,
@@ -431,6 +791,12 @@ def note_entry(
     contract=None,
     db_path=None,
     trade_id=None,
+    spot=None,
+    bars=None,
+    ticker_open=None,
+    spy_move_pct=None,
+    rate=None,
+    rate_source=None,
 ) -> None:
     """One shadow row for a paper entry. Pillars and the chain quote."""
     try:
@@ -450,14 +816,49 @@ def note_entry(
         ensure_schema(db_path)
         conn = _connect(db_path)
         try:
+            try:
+                marks = _entry_marks(
+                    conn,
+                    moment,
+                    ticker=ticker,
+                    direction=direction,
+                    quote=quote,
+                    quality=quality,
+                    contract=contract,
+                    spot=spot,
+                    bars=bars,
+                    ticker_open=ticker_open,
+                    spy_move_pct=spy_move_pct,
+                    rate=rate,
+                    rate_source=rate_source,
+                )
+            except Exception as exc:
+                print(f"[Shadow] entry marks failed: {type(exc).__name__}")
+                marks = {
+                    "spot": _positive(spot),
+                    "est_real_price": None,
+                    "delta": None,
+                    "gamma": None,
+                    "theta": None,
+                    "vega": None,
+                    "rate": None,
+                    "rate_source": None,
+                    "rs_pct": None,
+                    "rs_matches": None,
+                }
             conn.execute(
                 """
                 INSERT INTO shadow_entry_detail (
                     session_date, trade_id, ticker, direction, strike, expiration,
                     entry_at, t_score, s_score, liq_mult, pivot_sub, mom_sub,
                     drift_sub, vol_mult, squawk_s, bid, ask, spread_pct,
-                    quote_age_s, iv, volume, open_interest
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    quote_age_s, iv, volume, open_interest,
+                    spot, est_real_price, delta, gamma, theta, vega,
+                    rate, rate_source, rs_pct, rs_matches
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 """,
                 (
                     _session_date(moment),
@@ -482,6 +883,16 @@ def note_entry(
                     quality["iv"],
                     quality["volume"],
                     quality["open_interest"],
+                    marks["spot"],
+                    marks["est_real_price"],
+                    marks["delta"],
+                    marks["gamma"],
+                    marks["theta"],
+                    marks["vega"],
+                    marks["rate"],
+                    marks["rate_source"],
+                    marks["rs_pct"],
+                    marks["rs_matches"],
                 ),
             )
             conn.commit()
@@ -526,14 +937,16 @@ def _exit_mid_from_chain(trade, options_dict, now):
     return quote_from_row(row, now)
 
 
-def _record_exit_quote(conn, trade, quality, moment) -> None:
+def _record_exit_quote(conn, trade, quality, moment, marks=None) -> None:
     ident = _identity(trade)
+    extra = marks or {}
     conn.execute(
         """
         INSERT INTO shadow_exit_detail (
             session_date, trade_id, ticker, direction, strike, expiration,
-            exit_at, bid, ask, spread_pct, quote_age_s, iv, volume, open_interest
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            exit_at, bid, ask, spread_pct, quote_age_s, iv, volume, open_interest,
+            spot, est_real_price, delta
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             _session_date(moment),
@@ -550,6 +963,9 @@ def _record_exit_quote(conn, trade, quality, moment) -> None:
             quality.get("iv"),
             quality.get("volume"),
             quality.get("open_interest"),
+            extra.get("spot"),
+            extra.get("est_real_price"),
+            extra.get("delta"),
         ),
     )
 
@@ -771,13 +1187,27 @@ def _fetch_quote(fetch, trade, now):
     return quote_from_row(raw, now)
 
 
-def _apply_checkpoint(conn, row, slot: str, quality: dict) -> None:
-    bid_col = f"bid_{slot}"
-    mid_col = f"mid_{slot}"
-    conn.execute(
-        f"UPDATE shadow_post_exit SET {bid_col}=?, {mid_col}=? WHERE id=?",
-        (quality.get("bid"), quality.get("mid"), row["id"]),
-    )
+def _elapsed_minutes(exit_at: datetime, now: datetime):
+    seconds = (_moment(now) - _moment(exit_at)).total_seconds()
+    if seconds < 0:
+        return None
+    return seconds / 60.0
+
+
+def _apply_checkpoint(conn, row, slot: str, quality: dict, minutes=None) -> None:
+    if slot not in ("15", "30", "60", "1445"):
+        return
+    if slot in ("15", "30", "60"):
+        stored = minutes if quality.get("bid") is not None else None
+        conn.execute(
+            f"UPDATE shadow_post_exit SET bid_{slot}=?, mid_{slot}=?, mins_{slot}=? WHERE id=?",
+            (quality.get("bid"), quality.get("mid"), stored, row["id"]),
+        )
+    else:
+        conn.execute(
+            f"UPDATE shadow_post_exit SET bid_{slot}=?, mid_{slot}=? WHERE id=?",
+            (quality.get("bid"), quality.get("mid"), row["id"]),
+        )
     _recompute_range(conn, row["id"])
 
 
@@ -837,7 +1267,8 @@ def _checkpoints(conn, now, scored, fetch, session: str) -> None:
                 _health(conn, moment, "fail", type(exc).__name__)
                 quality = quote_from_row(None)
         for slot in pending:
-            _apply_checkpoint(conn, row, slot, quality)
+            minutes = _elapsed_minutes(exit_at, moment) if slot in ("15", "30", "60") else None
+            _apply_checkpoint(conn, row, slot, quality, minutes)
         if spent or quality.get("mid") is not None:
             print(
                 f"[Shadow] post-exit {row['ticker']} "
@@ -848,8 +1279,14 @@ def _checkpoints(conn, now, scored, fetch, session: str) -> None:
 def _note_closes(conn, closed, open_before, scored, moment) -> None:
     for trade in _merged_closes(closed, open_before):
         options = _options_for(scored, trade.get("ticker"))
-        quality = _exit_mid_from_chain(trade, options, moment)
-        _record_exit_quote(conn, trade, quality, moment)
+        raw = chain_row(options, _identity(trade))
+        quality = quote_from_row(raw, moment)
+        try:
+            marks = _exit_marks(conn, trade, raw, quality, options, moment)
+        except Exception as exc:
+            print(f"[Shadow] exit marks failed: {type(exc).__name__}")
+            marks = {"spot": None, "est_real_price": None, "delta": None}
+        _record_exit_quote(conn, trade, quality, moment, marks)
         _ensure_post_row(conn, trade, quality, moment)
 
 
@@ -864,9 +1301,11 @@ def _decision_fields(item) -> dict | None:
         score = _float(getattr(item, "score", None))
         admit = bool(getattr(item, "admit", False))
         reason = getattr(item, "reason", None)
-    if not ticker or score is None or score < SCORE_FLOOR or admit:
+    if not ticker or score is None or score < NEAR_MISS_FLOOR or admit:
         return None
     text = None if reason in (None, "") else str(reason)[:120]
+    if score < SCORE_FLOOR and not text:
+        text = "near_miss"
     return {"ticker": str(ticker).upper(), "score": score, "reason": text}
 
 
@@ -978,6 +1417,45 @@ def _mark_blocked(conn, now, scored, session: str, scanned: str) -> None:
         )
 
 
+def _note_underlying_path(conn, now, scored, closed, open_before) -> None:
+    """Ticker spot beside each still-open option mark. No new Yahoo call."""
+    closed_names = set()
+    for item in closed or []:
+        if isinstance(item, dict) and item.get("ticker"):
+            closed_names.add(str(item["ticker"]).upper())
+    session = _session_date(now)
+    marked = _utc_iso(now)
+    for trade in open_before or []:
+        if not isinstance(trade, dict):
+            continue
+        ticker = str(trade.get("ticker") or "").upper()
+        if not ticker or ticker in closed_names:
+            continue
+        try:
+            options = _options_for(scored, ticker)
+            spot = _positive(options.get("current_price")) if isinstance(options, dict) else None
+            raw = chain_row(options, _identity(trade))
+            quality = quote_from_row(raw, now)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO shadow_underlying_path (
+                    session_date, trade_id, ticker, marked_at, spot, option_bid, option_mid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session,
+                    _identity(trade)["trade_id"],
+                    ticker,
+                    marked,
+                    spot,
+                    quality.get("bid"),
+                    quality.get("mid"),
+                ),
+            )
+        except Exception as exc:
+            print(f"[Shadow] underlying path failed: {type(exc).__name__}")
+
+
 def _tape_work(now, scored, closed, open_before, decisions, db_path, fetch, select, blocked: bool) -> None:
     moment = _moment(now)
     session = _session_date(moment)
@@ -986,6 +1464,8 @@ def _tape_work(now, scored, closed, open_before, decisions, db_path, fetch, sele
     try:
         _note_closes(conn, closed, open_before, scored, moment)
         _checkpoints(conn, moment, scored, fetch, session)
+        if not blocked:
+            _note_underlying_path(conn, moment, scored, closed, open_before)
         if blocked:
             _note_blocked(conn, moment, scored, decisions, select)
         conn.commit()
@@ -1091,6 +1571,11 @@ def _refuse_path(path: str) -> None:
 
 
 def _sqlite_backup(src: str, dest: str) -> None:
+    """Copy with the SQLite backup API and compare that snapshot's counts.
+
+    The read transaction is the snapshot the backup copies. A row written
+    after it is not a mismatch.
+    """
     _refuse_path(src)
     _refuse_path(dest)
     if not os.path.isfile(src):
@@ -1098,40 +1583,54 @@ def _sqlite_backup(src: str, dest: str) -> None:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     source = sqlite3.connect(src, timeout=2.0)
     try:
+        source.execute("BEGIN")
+        captured = _row_counts_conn(source)
         target = sqlite3.connect(dest)
         try:
             source.backup(target)
         finally:
             target.close()
+        compare_db_counts(src, dest, os.path.basename(dest), captured=captured)
     finally:
+        try:
+            source.rollback()
+        except sqlite3.Error:
+            pass
         source.close()
-    compare_db_counts(src, dest, os.path.basename(dest))
+
+
+def _row_counts_conn(conn) -> dict[str, int]:
+    names = [
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+    counts = {}
+    for name in names:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            continue
+        counts[name] = conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+    return counts
 
 
 def _row_counts(path: str) -> dict[str, int]:
     conn = sqlite3.connect(path, timeout=2.0)
     try:
-        names = [
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )
-        ]
-        counts = {}
-        for name in names:
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                continue
-            counts[name] = conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
-        return counts
+        return _row_counts_conn(conn)
     finally:
         conn.close()
 
 
-def compare_db_counts(src: str, dest: str, name: str) -> None:
-    """Raise when the copy's row counts differ from the live database."""
+def compare_db_counts(src: str, dest: str, name: str, captured=None) -> None:
+    """Raise when the copy's row counts differ from the snapshot.
+
+    ``captured`` is the count taken in the backup transaction. Without it,
+    both files are counted as they stand now.
+    """
     try:
-        live = _row_counts(src)
+        live = dict(captured) if captured is not None else _row_counts(src)
         copy = _row_counts(dest)
     except Exception:
         raise RuntimeError(f"{name} unreadable") from None
@@ -1353,12 +1852,14 @@ _ASK_TOLERANCE_S = 5 * 60
 
 
 def quote_delay_lines(day, *, db_path=None, logs_dir=None) -> list:
-    """Recorded R beside the 15-minute quote estimate. Read only.
+    """Recorded R beside the quote-delay estimate. Read only.
 
     Real-time entry is the contract ask nearest 15 minutes after entry,
-    used when that mark is within 5 minutes. Real-time exit is
-    shadow_post_exit.bid_15. R_rt uses the TRADE line's planned_risk.
-    A missing price stays a lack. Nothing here is a live rule.
+    used when that mark is within 5 minutes. Real-time exit is the bid
+    stored with the minutes after exit at which it was captured. A bid
+    without those minutes is a lack of bid_15. R_rt uses planned_risk.
+    est_real R uses the delta-adjusted entry and exit. Nothing here is
+    a live rule.
     """
     try:
         session = day if isinstance(day, date) else date.fromisoformat(str(day))
@@ -1421,8 +1922,8 @@ def _quote_delay_lines(day: date, db_path, logs_dir) -> list:
     header = _QUOTE_HEADER
     intro = (
         "  real-time entry is the ask nearest 15 min after entry, within 5 min; "
-        "real-time exit is bid_15; "
-        "R_rt = (bid_15 - ask_15) x 100 x qty / planned_risk"
+        "real-time exit is the bid stored with its capture minutes; "
+        "R_rt = (exit bid - ask_15) x 100 x qty / planned_risk"
     )
     closes = _closed_rows(db_path, day)
     posted = _posted_trades(day, logs_dir) if closes else []
@@ -1434,7 +1935,7 @@ def _quote_delay_lines(day: date, db_path, logs_dir) -> list:
     for trade in closes:
         stamp = _take_stamp(posted, trade, used)
         ask = _ask_after_entry(db_path, trade)
-        bid = _bid_15(db_path, trade)
+        bid, minutes = _exit_bid(db_path, trade)
         planned = None if stamp is None else stamp.get("planned_risk")
         r_fill = None if stamp is None else stamp.get("r_fill")
         if r_fill is not None:
@@ -1446,7 +1947,8 @@ def _quote_delay_lines(day: date, db_path, logs_dir) -> list:
             both.append((r_fill, r_rt))
         else:
             lack += 1
-        lines.append(_delay_line(trade, r_fill, r_rt, missing))
+        est = _est_real_r(db_path, trade, planned)
+        lines.append(_delay_line(trade, r_fill, r_rt, missing, minutes, est))
     lines.append(
         f"  trades {len(closes)}  both {len(both)}  lack {lack}"
     )
@@ -1472,17 +1974,21 @@ def _delay_lack(ask, bid, planned, stamp):
     return None
 
 
-def _delay_line(trade, r_fill, r_rt, missing) -> str:
+def _delay_line(trade, r_fill, r_rt, missing, minutes=None, est_real=None) -> str:
     side = "C" if trade["direction"] == "CALL" else "P" if trade["direction"] == "PUT" else "?"
     strike = trade["strike"]
     strike_text = f"{strike:g}" if isinstance(strike, float) else str(strike)
     clock = trade["entry"].astimezone(CT).strftime("%H:%M") if trade.get("entry") else "n/a"
     rt = "n/a" if r_rt is None else _signed(r_rt)
     rec = "n/a" if r_fill is None else _signed(r_fill)
+    est = "n/a" if est_real is None else _signed(est_real)
     text = (
         f"  {trade['ticker']} {side} {strike_text} qty {trade['qty']}  "
         f"{clock}  recorded R {rec}  real-time R {rt}"
     )
+    if minutes is not None:
+        text += f"  exit {minutes:.1f} min"
+    text += f"  est_real R {est}"
     if missing:
         text += f"  lack {missing}"
     return text
@@ -1667,25 +2173,83 @@ def _ask_after_entry(db_path, trade):
     return best[1]
 
 
-def _bid_15(db_path, trade):
+def _exit_bid(db_path, trade):
+    """The stored exit bid and the minutes after exit when it was captured.
+
+    A bid without those minutes is not labeled as 15.
+    """
     trade_id = trade.get("trade_id")
     if not trade_id:
-        return None
+        return None, None
     conn = _connect_ro(db_path)
     if conn is None or not _has(conn, "shadow_post_exit"):
         if conn is not None:
             conn.close()
-        return None
+        return None, None
     try:
-        row = conn.execute(
-            "SELECT bid_15 FROM shadow_post_exit WHERE trade_id=? ORDER BY id",
-            (trade_id,),
-        ).fetchone()
+        try:
+            row = conn.execute(
+                """
+                SELECT bid_15, mins_15 FROM shadow_post_exit
+                WHERE trade_id=? ORDER BY id
+                """,
+                (trade_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None, None
     finally:
         conn.close()
     if row is None:
+        return None, None
+    bid = _float(row["bid_15"])
+    minutes = _float(row["mins_15"])
+    if bid is None or minutes is None:
+        return None, None
+    return bid, minutes
+
+
+def _est_real_r(db_path, trade, planned):
+    """(est_real exit - est_real entry) x 100 x qty / planned_risk."""
+    trade_id = trade.get("trade_id")
+    qty = trade.get("qty")
+    if not trade_id or planned in (None, 0) or not qty:
         return None
-    return _float(row[0])
+    conn = _connect_ro(db_path)
+    if conn is None:
+        return None
+    try:
+        try:
+            entry = None
+            exit_px = None
+            if _has(conn, "shadow_entry_detail"):
+                row = conn.execute(
+                    """
+                    SELECT est_real_price FROM shadow_entry_detail
+                    WHERE trade_id=? AND est_real_price IS NOT NULL
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (trade_id,),
+                ).fetchone()
+                if row is not None:
+                    entry = _float(row["est_real_price"])
+            if _has(conn, "shadow_exit_detail"):
+                row = conn.execute(
+                    """
+                    SELECT est_real_price FROM shadow_exit_detail
+                    WHERE trade_id=? AND est_real_price IS NOT NULL
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (trade_id,),
+                ).fetchone()
+                if row is not None:
+                    exit_px = _float(row["est_real_price"])
+        except sqlite3.OperationalError:
+            return None
+    finally:
+        conn.close()
+    if entry is None or exit_px is None:
+        return None
+    return (exit_px - entry) * 100.0 * qty / planned
 
 
 def _parse_any(text):

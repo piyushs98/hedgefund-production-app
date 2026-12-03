@@ -12,8 +12,12 @@ a background trading thread forever.
 
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
+from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
 import yfinance as yf
@@ -88,6 +92,7 @@ def reset_crumb_backoff_for_tests() -> None:
         _crumb_backoff_until = 0.0
         _crumb_backoff_exp = 0
         _crumb_429_hits = 0
+    reset_shadow_pause_for_tests()
 
 
 def reset_request_pace_for_tests() -> None:
@@ -129,7 +134,9 @@ def note_crumb_429() -> float:
         )
         _crumb_backoff_exp = min(_crumb_backoff_exp + 1, 8)
         _crumb_backoff_until = time.monotonic() + delay
-        return float(delay)
+    if _yahoo_role.get() != "shadow":
+        note_live_yahoo_block("crumb")
+    return float(delay)
 
 
 def note_crumb_ok() -> None:
@@ -177,9 +184,98 @@ def _note_crumb_response(url, response) -> None:
         note_crumb_ok()
 
 
+# Shadow Yahoo yields to a live 429 or crumb error for the rest of the
+# Chicago day. Live calls are never paused. A shadow 429 does not latch.
+_yahoo_role: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "yahoo_role", default="live"
+)
+_shadow_pause_lock = threading.Lock()
+_shadow_paused_day: str | None = None
+_shadow_pause_reason = ""
+_shadow_pause_logged_day: str | None = None
+
+
+def _chicago_day() -> str:
+    return datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+
+
+@contextmanager
+def shadow_scope():
+    """Mark Yahoo calls on this thread as shadow. The default role stays live."""
+    token = _yahoo_role.set("shadow")
+    try:
+        yield
+    finally:
+        _yahoo_role.reset(token)
+
+
+def shadow_yahoo_paused() -> bool:
+    with _shadow_pause_lock:
+        return _shadow_paused_day == _chicago_day()
+
+
+def note_live_yahoo_block(reason: str) -> None:
+    """Pause shadow Yahoo for this Chicago day. A shadow caller cannot latch."""
+    global _shadow_paused_day, _shadow_pause_reason
+    if _yahoo_role.get() == "shadow":
+        return
+    text = "429" if str(reason) == "429" else "crumb"
+    with _shadow_pause_lock:
+        day = _chicago_day()
+        if _shadow_paused_day == day:
+            return
+        _shadow_paused_day = day
+        _shadow_pause_reason = text
+
+
+def reset_shadow_pause_for_tests() -> None:
+    global _shadow_paused_day, _shadow_pause_reason, _shadow_pause_logged_day
+    with _shadow_pause_lock:
+        _shadow_paused_day = None
+        _shadow_pause_reason = ""
+        _shadow_pause_logged_day = None
+
+
+def _log_shadow_pause_once() -> None:
+    global _shadow_pause_logged_day
+    with _shadow_pause_lock:
+        day = _shadow_paused_day
+        reason = _shadow_pause_reason or "paused"
+        if not day or _shadow_pause_logged_day == day:
+            return
+        _shadow_pause_logged_day = day
+    print(f"[Shadow] yahoo paused for the day: {reason}")
+
+
+def _synthetic_paused() -> requests.Response:
+    response = requests.Response()
+    response.status_code = 503
+    response.reason = "Service Unavailable"
+    response.url = ""
+    response.headers["Content-Type"] = "text/plain"
+    response.encoding = "utf-8"
+    response._content = b"paused"
+    return response
+
+
+def _latch_live_block(url, response) -> None:
+    if _yahoo_role.get() == "shadow":
+        return
+    code = getattr(response, "status_code", None)
+    if code == 429:
+        note_live_yahoo_block("429")
+        return
+    final_url = str(getattr(response, "url", "") or "")
+    if (_is_crumb_url(url) or _is_crumb_url(final_url)) and code != 200:
+        note_live_yahoo_block("crumb")
+
+
 def _request_with_crumb_backoff(method, url, *args, **kwargs):
     global _crumb_429_hits
     url_text = url if isinstance(url, str) else str(url)
+    if _yahoo_role.get() == "shadow" and shadow_yahoo_paused():
+        _log_shadow_pause_once()
+        return _synthetic_paused()
     if _is_crumb_url(url_text) and crumb_backoff_remaining() > 0:
         remaining = crumb_backoff_remaining()
         with _crumb_lock:
@@ -191,6 +287,7 @@ def _request_with_crumb_backoff(method, url, *args, **kwargs):
         return _synthetic_crumb_429(url_text)
     _pace_before_send()
     response = _original_session_request(method, url, *args, **kwargs)
+    _latch_live_block(url_text, response)
     _note_crumb_response(url_text, response)
     return response
 

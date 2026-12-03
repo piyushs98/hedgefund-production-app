@@ -339,6 +339,23 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(text, "backup FAILED: news_room.db rows live 5 copy 4")
         self.assertNotIn(self.tmp.name, text)
 
+    def test_a_write_after_the_snapshot_is_not_a_mismatch(self):
+        src = self._db("news_room.db", 2)
+        dest = os.path.join(self.tmp.name, "copy.db")
+        original = shadow_tape.compare_db_counts
+
+        def write_then_compare(path, copy, name, captured=None):
+            conn = sqlite3.connect(path)
+            conn.execute("INSERT INTO rows (v) VALUES ('late')")
+            conn.commit()
+            conn.close()
+            return original(path, copy, name, captured=captured)
+
+        with mock.patch.object(shadow_tape, "compare_db_counts", side_effect=write_then_compare):
+            shadow_tape._sqlite_backup(src, dest)
+        self.assertEqual(self._count(dest), 2)
+        self.assertEqual(self._count(src), 3)
+
     def test_the_failure_note_is_not_critical_and_has_no_path(self):
         with mock.patch.object(shadow_tape, "_under_test", return_value=False), \
                 mock.patch("broadcaster.send_discord_alert", return_value=True) as send:
@@ -461,13 +478,15 @@ class PostExitTests(_TapeDb):
         )
         self._pass(10, 21, fetch=fetch)
         self.assertEqual(calls, [True])
-        row = _rows(self.db, "SELECT bid_15, bid_30, mid_15 FROM shadow_post_exit")[0]
+        row = _rows(self.db, "SELECT bid_15, bid_30, mid_15, mins_15 FROM shadow_post_exit")[0]
         self.assertAlmostEqual(row["bid_15"], 2.20)
         self.assertAlmostEqual(row["mid_15"], 2.30)
+        self.assertAlmostEqual(row["mins_15"], 21.0)
         self.assertIsNone(row["bid_30"])
         self._pass(10, 36, fetch=fetch)
-        row = _rows(self.db, "SELECT bid_30 FROM shadow_post_exit")[0]
+        row = _rows(self.db, "SELECT bid_30, mins_30 FROM shadow_post_exit")[0]
         self.assertAlmostEqual(row["bid_30"], 2.20)
+        self.assertAlmostEqual(row["mins_30"], 36.0)
 
     def test_a_target_at_the_close_is_left_null(self):
         calls = []
@@ -535,7 +554,7 @@ class PostExitTests(_TapeDb):
                 """
             )
             conn.execute(
-                "INSERT INTO shadow_yahoo_extra (session_date, calls) VALUES ('2026-11-16', 150)"
+                "INSERT INTO shadow_yahoo_extra (session_date, calls) VALUES ('2026-11-16', 200)"
             )
 
         fetched = []
@@ -548,7 +567,7 @@ class PostExitTests(_TapeDb):
         self.assertEqual(fetched, [])
         row = _rows(self.db, "SELECT mid_15, calls FROM shadow_post_exit, shadow_yahoo_extra")[0]
         self.assertIsNone(row["mid_15"])
-        self.assertEqual(row["calls"], 150)
+        self.assertEqual(row["calls"], 200)
 
 
 class BlockedTests(_TapeDb):
@@ -583,7 +602,7 @@ class BlockedTests(_TapeDb):
                 ("QQQ", 91),
             )
         ]
-        # Admit stays out. Score 69 stays out. The cap keeps five.
+        # Admit stays out. Score 69 is eligible and loses the cap of five.
         decisions.append({"ticker": "IWM", "score": 95, "admit": True, "reason": "admit"})
         shadow_tape.on_full_scan(
             _at(10, 0),
@@ -692,17 +711,19 @@ class BlockedTests(_TapeDb):
 
 
 class BudgetTests(unittest.TestCase):
-    def test_the_published_budget_stays_under_the_cap_until_thirty_closes(self):
+    def test_the_published_budget_stays_under_the_cap(self):
         self.assertEqual(shadow_tape.BLOCKED_CALLS, 0)
         self.assertEqual(shadow_tape.REGIME_CALLS, 54)
+        self.assertEqual(shadow_tape.VIX1D_DAILY_CALLS, 1)
+        self.assertEqual(shadow_tape.RATE_CALLS, 1)
+        self.assertEqual(shadow_tape.BAR_CALLS, 10)
         self.assertEqual(shadow_tape.POST_EXIT_PER_CLOSE, 4)
-        self.assertEqual(shadow_tape.DAILY_CAP, 150)
-        self.assertLess(
-            shadow_tape.REGIME_CALLS + 8 * shadow_tape.POST_EXIT_PER_CLOSE,
-            shadow_tape.DAILY_CAP,
-        )
+        self.assertEqual(shadow_tape.DAILY_CAP, 200)
+        self.assertEqual(shadow_tape.QUIET_CALLS, 56)
+        self.assertEqual(shadow_tape.FULL_CALLS, 186)
+        self.assertLess(shadow_tape.FULL_CALLS, shadow_tape.DAILY_CAP)
         self.assertGreater(
-            shadow_tape.REGIME_CALLS + 30 * shadow_tape.POST_EXIT_PER_CLOSE,
+            shadow_tape.QUIET_CALLS + shadow_tape.BAR_CALLS + 36 * shadow_tape.POST_EXIT_PER_CLOSE,
             shadow_tape.DAILY_CAP,
         )
 
@@ -820,9 +841,19 @@ class ReportTests(_TapeDb):
             )
             conn.execute(
                 """INSERT INTO shadow_post_exit
-                   (session_date, trade_id, ticker, exit_at, bid_15)
+                   (session_date, trade_id, ticker, exit_at, bid_15, mins_15)
                    VALUES ('2026-11-16', 't-both', 'GOOGL',
-                           '2026-11-16T17:33:11Z', 2.35)"""
+                           '2026-11-16T17:33:11Z', 2.35, 16.0)"""
+            )
+            conn.execute(
+                """INSERT INTO shadow_entry_detail
+                   (session_date, trade_id, ticker, est_real_price)
+                   VALUES ('2026-11-16', 't-both', 'GOOGL', 1.60)"""
+            )
+            conn.execute(
+                """INSERT INTO shadow_exit_detail
+                   (session_date, trade_id, ticker, est_real_price)
+                   VALUES ('2026-11-16', 't-both', 'GOOGL', 2.50)"""
             )
             conn.execute(
                 """INSERT INTO shadow_post_exit
@@ -852,8 +883,11 @@ class ReportTests(_TapeDb):
         self.assertIn("GOOGL C 300 qty 4", text)
         self.assertIn("recorded R +2.77", text)
         self.assertIn("real-time R +0.77", text)
+        self.assertIn("exit 16.0 min", text)
+        self.assertIn("est_real R +2.90", text)
         self.assertIn("QQQ C 665 qty 1", text)
         self.assertIn("lack bid_15", text)
+        self.assertIn("est_real R n/a", text)
         self.assertIn("trades 2  both 1  lack 1", text)
         self.assertIn("recorded R +3.22", text)
         self.assertIn("both-price recorded R +2.77  real-time R +0.77", text)
@@ -897,3 +931,277 @@ class SessionLineTests(_TapeDb):
         backup = [part for part in line.split("|") if part.startswith("backup")]
         self.assertEqual(backup, ["backup FAILED: not run under test"])
         self.assertNotIn("incomplete=1", line)
+
+
+class NearMissTests(_TapeDb):
+    def test_scores_from_65_share_the_scan_cap(self):
+        seen = []
+
+        def select(options, pivot, atr, ticker):
+            seen.append(ticker)
+            return {"direction": "CALL", "strike": 100, "expiration": "2026-11-20", "ask": 1}
+
+        decisions = [
+            {"ticker": "AAA", "score": 64, "admit": False, "reason": "low"},
+            {"ticker": "BBB", "score": 69, "admit": False, "reason": ""},
+            {"ticker": "CCC", "score": 90, "admit": False, "reason": "gate"},
+            {"ticker": "DDD", "score": 68, "admit": False},
+            {"ticker": "EEE", "score": 67, "admit": False, "reason": "spread"},
+            {"ticker": "FFF", "score": 66, "admit": False, "reason": "x"},
+            {"ticker": "GGG", "score": 65, "admit": False, "reason": "y"},
+            {"ticker": "HHH", "score": 99, "admit": True, "reason": "admit"},
+        ]
+        shadow_tape.on_full_scan(
+            _at(10, 0),
+            scored={},
+            decisions=decisions,
+            db_path=self.db,
+            select=select,
+        )
+        self.assertEqual(seen, ["CCC", "BBB", "DDD", "EEE", "FFF"])
+        rows = _rows(self.db, "SELECT ticker, block_reason FROM shadow_blocked ORDER BY score DESC")
+        self.assertEqual([row["ticker"] for row in rows], ["CCC", "BBB", "DDD", "EEE", "FFF"])
+        reasons = {row["ticker"]: row["block_reason"] for row in rows}
+        self.assertEqual(reasons["BBB"], "near_miss")
+        self.assertEqual(reasons["DDD"], "near_miss")
+        self.assertEqual(reasons["CCC"], "gate")
+        self.assertFalse(_rows(self.db, "SELECT 1 FROM shadow_blocked WHERE ticker='AAA'"))
+        self.assertFalse(_rows(self.db, "SELECT 1 FROM shadow_blocked WHERE ticker='GGG'"))
+        self.assertFalse(_rows(self.db, "SELECT calls FROM shadow_yahoo_extra"))
+
+
+class FillTests(_TapeDb):
+    def test_greeks_est_real_and_relative_strength_stay_null_when_an_input_is_missing(self):
+        import shadow_fill
+        self.assertIsNone(shadow_fill.black_scholes_greeks(None, 100, 0.2, 30, 0.045))
+        self.assertIsNone(shadow_fill.black_scholes_greeks(100, 100, 0.2, 0, 0.045))
+        call = shadow_fill.black_scholes_greeks(100, 100, 0.2, 30, 0.045)
+        put = shadow_fill.black_scholes_greeks(100, 100, 0.2, 30, 0.045, put=True)
+        self.assertAlmostEqual(put["delta"], call["delta"] - 1.0)
+        deep = shadow_fill.black_scholes_greeks(200, 100, 0.2, 30, 0.045)
+        self.assertGreater(deep["delta"], 0.9)
+        otm = shadow_fill.black_scholes_greeks(50, 100, 0.2, 30, 0.045)
+        self.assertLess(otm["delta"], 0.1)
+        self.assertIsNone(shadow_fill.est_real_price(1.10, None, 101, 100))
+        self.assertAlmostEqual(shadow_fill.est_real_price(1.10, 0.50, 101, 100), 1.60)
+        rs, match = shadow_fill.relative_strength(101, 100, 0.5, "CALL")
+        self.assertAlmostEqual(rs, 0.5)
+        self.assertEqual(match, 1)
+        _rs, put_match = shadow_fill.relative_strength(101, 100, 0.5, "PUT")
+        self.assertEqual(put_match, 0)
+        self.assertEqual(shadow_fill.relative_strength(101, 0, 0.5, "CALL"), (None, None))
+        flat, flat_match = shadow_fill.relative_strength(100, 100, 0.0, "CALL")
+        self.assertEqual(flat, 0)
+        self.assertIsNone(flat_match)
+        later = [{"ts": _at(8, 46), "open": 50, "close": 51}]
+        self.assertIsNone(shadow_fill.session_open(later))
+        self.assertIsNone(shadow_fill.price_at(later, _at(8, 30)))
+        self.assertEqual(
+            shadow_fill.price_at([{"ts": _at(9, 59), "close": 100}], _at(9, 59, 40)),
+            100,
+        )
+
+    def test_an_entry_stores_the_adjusted_fill_the_spot_and_the_greeks(self):
+        import shadow_fill
+        quote_at = _at(9, 59)
+        bars = [
+            {"ts": _at(8, 30), "open": 100.0, "close": 100.0},
+            {"ts": quote_at, "close": 100.0},
+        ]
+        shadow_tape.note_entry(
+            ticker="AAPL",
+            direction="CALL",
+            entry_at=_at(10, 0),
+            quote={
+                "bid": 1.00,
+                "ask": 1.10,
+                "impliedVolatility": 0.25,
+                "lastTradeDate": quote_at,
+            },
+            contract={"strike": 100, "expiration": "2026-11-20", "direction": "CALL"},
+            db_path=self.db,
+            trade_id="t-fill",
+            spot=101,
+            bars=bars,
+            spy_move_pct=0.5,
+        )
+        row = _rows(self.db, "SELECT * FROM shadow_entry_detail")[0]
+        greeks = shadow_fill.black_scholes_greeks(101, 100, 0.25, 4, 0.045)
+        self.assertAlmostEqual(row["quote_age_s"], 60.0)
+        self.assertAlmostEqual(row["spot"], 101.0)
+        self.assertAlmostEqual(row["delta"], greeks["delta"])
+        self.assertAlmostEqual(row["gamma"], greeks["gamma"])
+        self.assertAlmostEqual(row["theta"], greeks["theta"])
+        self.assertAlmostEqual(row["vega"], greeks["vega"])
+        self.assertAlmostEqual(row["rate"], 0.045)
+        self.assertEqual(row["rate_source"], "fixed")
+        self.assertAlmostEqual(
+            row["est_real_price"],
+            1.10 + greeks["delta"] * (101 - 100),
+        )
+        self.assertAlmostEqual(row["rs_pct"], 0.5)
+        self.assertEqual(row["rs_matches"], 1)
+        rate = _rows(self.db, "SELECT rate, source FROM shadow_rate")[0]
+        self.assertAlmostEqual(rate["rate"], 0.045)
+        self.assertEqual(rate["source"], "fixed")
+
+    def test_the_bill_rate_is_the_yahoo_close_divided_by_100(self):
+        class Frame:
+            empty = False
+            columns = ["Open", "High", "Low", "Close"]
+
+            def iterrows(self):
+                yield datetime(2026, 12, 1), {
+                    "Open": 4.2, "High": 4.3, "Low": 4.1, "Close": 4.25,
+                }
+
+        class Ticker:
+            def history(self, **_kwargs):
+                return Frame()
+
+        with mock.patch("yf_client.ticker", return_value=Ticker()):
+            self.assertAlmostEqual(shadow_tape._fetch_irx(), 0.0425)
+
+    def test_an_exit_pass_stores_the_spot_next_to_the_open_mark(self):
+        chain = {
+            "current_price": 101.25,
+            "chains": {
+                "2026-11-20": {
+                    "calls": [{"strike": 100, "bid": 1.2, "ask": 1.4}],
+                    "puts": [],
+                }
+            },
+        }
+        trade = {
+            "ticker": "AAPL",
+            "direction": "CALL",
+            "strike": 100,
+            "expiration": "2026-11-20",
+            "trade_id": "open-1",
+        }
+        shadow_tape.on_exit_pass(
+            _at(10, 5),
+            scored={"AAPL": {"options_dict": chain}},
+            open_before=[trade],
+            db_path=self.db,
+            fetch=lambda *_args: {"bid": 9, "ask": 9, "mid": 9},
+        )
+        rows = _rows(self.db, "SELECT * FROM shadow_underlying_path")
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["spot"], 101.25)
+        self.assertAlmostEqual(rows[0]["option_bid"], 1.2)
+        self.assertAlmostEqual(rows[0]["option_mid"], 1.3)
+        shadow_tape.on_exit_pass(
+            _at(10, 10),
+            scored={"AAPL": {"options_dict": chain}},
+            closed=[{"ticker": "AAPL", "reason": "STOP_LOSS"}],
+            open_before=[trade],
+            db_path=self.db,
+            fetch=lambda *_args: {"bid": 9, "ask": 9, "mid": 9},
+        )
+        self.assertEqual(
+            _rows(self.db, "SELECT COUNT(*) AS n FROM shadow_underlying_path")[0]["n"],
+            1,
+        )
+
+    def test_a_bid_without_capture_minutes_is_not_called_fifteen(self):
+        import json
+        shadow_tape.ensure_schema(self.db)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                """CREATE TABLE trade_history (
+                    id INTEGER PRIMARY KEY, closed_at TEXT, ticker TEXT,
+                    direction TEXT, strike REAL, notes TEXT, contract_json TEXT
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE position_marks (
+                    id INTEGER PRIMARY KEY, ts TEXT, trade_id TEXT, ask REAL
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO trade_history
+                   (closed_at, ticker, direction, strike, notes, contract_json)
+                   VALUES ('2026-11-16T17:00:00Z', 'SPY', 'CALL', 740, 'EXIT:TIME_STOP', ?)""",
+                (json.dumps({
+                    "trade_id": "t-bare",
+                    "quantity": 1,
+                    "entry_timestamp": "2026-11-16T16:00:00Z",
+                }),),
+            )
+            conn.execute(
+                """INSERT INTO position_marks (ts, trade_id, ask)
+                   VALUES ('2026-11-16T16:15:00Z', 't-bare', 1.0)"""
+            )
+            conn.execute(
+                """INSERT INTO shadow_post_exit
+                   (session_date, trade_id, ticker, exit_at, bid_15)
+                   VALUES ('2026-11-16', 't-bare', 'SPY', '2026-11-16T17:00:00Z', 1.2)"""
+            )
+        log = os.path.join(self.tmp.name, "bot-2026-11-16.log")
+        with open(log, "w", encoding="utf-8") as handle:
+            handle.write(
+                "[Exits] TRADE|v91c6693|2026-11-16|SPY|C|740|2026-12-04|"
+                "qty1|10:00|entry_mid 1|entry_ask 1|11:00|"
+                "exit_mid 1|exit_bid 1|TIME_STOP|"
+                "pnl_mid 0|pnl_fill 0|planned_risk 100|R_fill +0.10|\n"
+            )
+        text = "\n".join(shadow_tape.quote_delay_lines(
+            date(2026, 11, 16), db_path=self.db, logs_dir=self.tmp.name
+        ))
+        spy = [line for line in text.splitlines() if "SPY C 740" in line][0]
+        self.assertIn("lack bid_15", spy)
+        self.assertNotIn(" min", spy)
+
+
+class YahooPauseTests(unittest.TestCase):
+    def test_a_live_429_pauses_shadow_calls_for_the_chicago_day(self):
+        import yf_client
+        yf_client.reset_shadow_pause_for_tests()
+        yf_client.reset_crumb_backoff_for_tests()
+        self.addCleanup(yf_client.reset_shadow_pause_for_tests)
+        self.addCleanup(yf_client.reset_crumb_backoff_for_tests)
+        yf_client.note_crumb_429()
+        self.assertTrue(yf_client.shadow_yahoo_paused())
+        yf_client.note_crumb_ok()
+        self.assertTrue(yf_client.shadow_yahoo_paused())
+        self.assertEqual(yf_client.crumb_backoff_remaining(), 0)
+        sent = []
+
+        def original(method, url, *args, **kwargs):
+            sent.append(str(url))
+            response = __import__("requests").Response()
+            response.status_code = 200
+            response.url = str(url)
+            response._content = b"ok"
+            return response
+
+        with mock.patch.object(yf_client, "_original_session_request", side_effect=original):
+            with yf_client.shadow_scope():
+                paused = yf_client._request_with_crumb_backoff(
+                    "GET", "https://query1.finance.yahoo.com/v8/finance/chart/SPY"
+                )
+            self.assertEqual(sent, [])
+            self.assertEqual(paused.status_code, 503)
+            self.assertNotIn(b"429", paused.content)
+            live = yf_client._request_with_crumb_backoff(
+                "GET", "https://query1.finance.yahoo.com/v8/finance/chart/SPY"
+            )
+            self.assertEqual(live.status_code, 200)
+            self.assertEqual(len(sent), 1)
+        yf_client.reset_shadow_pause_for_tests()
+        yf_client.reset_crumb_backoff_for_tests()
+
+        def rejected(method, url, *args, **kwargs):
+            response = __import__("requests").Response()
+            response.status_code = 429
+            response.url = str(url)
+            response._content = b"slow down"
+            return response
+
+        with mock.patch.object(yf_client, "_original_session_request", side_effect=rejected):
+            with yf_client.shadow_scope():
+                yf_client._request_with_crumb_backoff(
+                    "GET", "https://query1.finance.yahoo.com/v8/finance/chart/QQQ"
+                )
+        self.assertFalse(yf_client.shadow_yahoo_paused())

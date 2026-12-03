@@ -991,6 +991,9 @@ def _shadow_note_open(
     try:
         def _run() -> None:
             import shadow_context
+            spot = None
+            if isinstance(options_dict, dict):
+                spot = options_dict.get("current_price")
             shadow_context.note_open(
                 ticker=ticker,
                 direction=direction,
@@ -999,6 +1002,7 @@ def _shadow_note_open(
                 components=components,
                 quote=quote,
                 contract=contract,
+                spot=spot,
             )
 
         pool = ThreadPoolExecutor(max_workers=1)

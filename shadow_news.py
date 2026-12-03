@@ -1213,12 +1213,13 @@ def _tnx_history(start: datetime, end: datetime) -> dict:
     frame = None
     error = None
     try:
-        frame = yf_client.ticker(YIELD_SYMBOL).history(
-            start=start,
-            end=end + timedelta(minutes=1),
-            interval="1m",
-            auto_adjust=False,
-        )
+        with yf_client.shadow_scope():
+            frame = yf_client.ticker(YIELD_SYMBOL).history(
+                start=start,
+                end=end + timedelta(minutes=1),
+                interval="1m",
+                auto_adjust=False,
+            )
     except Exception as exc:
         error = type(exc).__name__
     return {
@@ -1355,13 +1356,14 @@ def _symbol_history(symbol: str, start: datetime, end: datetime, *, prepost: boo
     frame = None
     error = None
     try:
-        frame = yf_client.ticker(symbol).history(
-            start=start,
-            end=end + timedelta(minutes=1),
-            interval="1m",
-            auto_adjust=False,
-            prepost=prepost,
-        )
+        with yf_client.shadow_scope():
+            frame = yf_client.ticker(symbol).history(
+                start=start,
+                end=end + timedelta(minutes=1),
+                interval="1m",
+                auto_adjust=False,
+                prepost=prepost,
+            )
     except Exception as exc:
         error = type(exc).__name__
     return {

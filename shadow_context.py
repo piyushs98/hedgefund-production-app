@@ -430,6 +430,12 @@ def note_open(
     quote=None,
     contract=None,
     trade_id=None,
+    spot=None,
+    bars=None,
+    ticker_open=None,
+    spy_move_pct=None,
+    rate=None,
+    rate_source=None,
 ) -> None:
     """Log one tag after a paper open. A failure does not change the open."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -474,6 +480,12 @@ def note_open(
             contract=contract,
             db_path=db_path,
             trade_id=trade_id,
+            spot=spot,
+            bars=bars,
+            ticker_open=ticker_open,
+            spy_move_pct=spy_move_pct,
+            rate=rate,
+            rate_source=rate_source,
         )
     except Exception as exc:
         print(f"[Shadow] entry tape failed: {type(exc).__name__}")

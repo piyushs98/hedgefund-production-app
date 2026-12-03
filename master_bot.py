@@ -1530,6 +1530,9 @@ def run_portfolio_scan(
                                         f"[Shadow] entry tape failed: "
                                         f"{type(tape_err).__name__}"
                                     )
+                                spot = None
+                                if isinstance(options_dict, dict):
+                                    spot = options_dict.get("current_price")
                                 shadow_context.note_open(
                                     ticker=ticker,
                                     direction=contract.get("direction"),
@@ -1538,6 +1541,7 @@ def run_portfolio_scan(
                                     components=components,
                                     quote=quote,
                                     contract=contract,
+                                    spot=spot,
                                 )
                             except Exception as tag_err:
                                 print(

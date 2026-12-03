@@ -59,6 +59,7 @@ is the durable store. Reconstruct from TRADE and SESSION lines.
 | 2026-12-01 | Freeze exception 25, directed by the operator, before the Dec 2 session. Sandbox executor mirrors 70+ from Dec 2 to exercise the order path; real-money phase 1 stays 80+ (registered). `EXECUTOR_MIN_SCORE` defaults to 80 and is 70 in the sandbox `.env`. `EXECUTION_MODE=live` or `LIVE_TRADING_ENABLED=true` refuses to start when that value is below 80 and sends CRITICAL. The boot line and every ORDER and MISSED line show the threshold. The other executor caps are unchanged. Stamp stays `v91c6693`. No stamped file. Scoring, sizing, stops, exits, the gate, the universe, and cadence are unchanged. |
 | 2026-12-01 | Freeze exception 26, directed by the operator, before the Dec 2 session. Sandbox `positions()` returned SPY with an empty option type and no strike. The call, the 742 strike, the 2026-12-04 expiry, and the contract id sit on the leg, and the leg has no quantity. The Wednesday drill and a flatten could not select that contract. `positions()` now reads those fields from each option leg when the position itself does not carry them. One option leg uses the position quantity as its size. A quantity on that leg, including zero, is the free quantity. A missing leg quantity is not zero. Two option legs stay two positions and are not given the position quantity. Reconcile, free quantity, boot flatten, the kill switch, and the Dec 2 drill match that identity. Stamp stays `v91c6693`. No stamped file. Scoring, sizing, stops, exits, the gate, the universe, and cadence are unchanged. |
 | 2026-12-02 | Freeze exception 27, directed by the operator, before the Dec 3 session. Executor and drill only, plus the backup check. Sandbox order-status reads are at most one every 10 seconds per order. HTTP 429 waits 15 seconds and is retried once; a 429 is not an order status. The Thursday 08:31 CT drill on the sandbox cash account places STOP_LOSS_LIMIT DAY on the held SPY 742 call, replaces it with a limit sell at the Webull bid minus $0.05, and steps that price down $0.05 every 2 minutes for up to 6 minutes, never below the bid minus $0.25. A rejected replace cancels the stop and places the limit. If the call is still held at 08:44, the same job is loaded for Friday 08:31. The executor heartbeat uses a 10 second timeout and one retry, and logs the reason only when both fail. After each backup the paper bot opens the copied databases, compares row counts, and writes `backup ok (verified)` or `backup FAILED: <reason>` on SESSION_FINAL. Stamp stays `v91c6693`. No stamped file. Scoring, sizing, stops, exits, the gate, the universe, and cadence are unchanged. |
+| 2026-12-02 | Freeze exception 28, directed by the operator, before the Dec 3 session. Shadow only. Backup verification compares each copy with the row counts taken in the same snapshot transaction. A table written after that snapshot is not a failed backup. Post-exit `bid_15`, `bid_30`, and `bid_60` store the minutes after exit at which the bid was captured, and the evening quote-delay estimate uses those minutes. A bid without them is not labeled as 15. VIX1D at the open was NULL on Dec 1 and Dec 2 because the 1-minute series had no 08:30 CT bar. The open is the daily bar's Open, fetched once per session. A missing daily open stays NULL. A later 1-minute bar is not a stand-in. Shadow fields for the delta-adjusted fill, quote age and spot, entry greeks, the underlying path, relative strength, and scores 65–69 are recorded below under Shadow data. The shadow Yahoo cap is 200 calls a day. A live Yahoo 429 or crumb error pauses shadow Yahoo calls for the rest of that Chicago day. Live calls are not paused. Stamp stays `v91c6693`. No stamped file. Scoring, sizing, stops, exits, the gate, the universe, and cadence are unchanged. |
 
 ## Pre-registered decisions for session 30
 
@@ -236,6 +237,36 @@ has not printed yet. Each paper close that day gets a shadow close-tag
 row for every calendar event released between entry and exit, with parsed
 actual, forecast, prior, surprise, and SPY/QQQ reaction. A failure logs
 and sends one non-critical Discord note. It does not change the fill.
+
+## Shadow data
+
+Recorded 2026-12-02, before the Dec 3 session. Shadow only.
+The trading stamp stays `v91c6693`. These fields do not change a score,
+the gate, a size, a stop, or an exit. A missing input stays NULL.
+
+no adoption without the 30-session out-of-sample rule
+
+- Delta-adjusted fill. At a paper entry the quote used is the ask. At a
+  paper exit it is the bid. `est_real_price` is that quote plus delta
+  times the ticker's move from the option quote's 1-minute bar to the
+  ticker price at the fill. The evening quote-delay block prints
+  `est_real R` beside the capture-minute estimate. It is not on
+  SESSION_FINAL.
+- Quote age and spot. The option `lastTradeDate` age in seconds, and
+  the ticker spot, are stored at entry and at exit.
+- Entry greeks. Delta, gamma, theta, and vega come from Black-Scholes
+  using the chain IV, the spot, calendar days to expiry, and the
+  recorded risk-free rate. The rate is the latest 13-week T-bill
+  (`^IRX` close divided by 100). If that print is missing, the rate is
+  the fixed 4.5% and the source is recorded. Theta is per calendar day.
+- Underlying path. Each exit pass stores the ticker spot next to the
+  option bid and mid of every position still open.
+- Relative strength. At entry, the ticker's percent since the 08:30 CT
+  open minus SPY's percent since the open. The sign matches a call when
+  it is positive and a put when it is negative.
+- Near misses. Scores from 65 through 69 are stored with the
+  gate-blocked names. They share the 5-per-scan and 15-per-day caps.
+  They do not add a Yahoo call.
 
 ## Shadow hypotheses, pre-registered 2026-11-26
 

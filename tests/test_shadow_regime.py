@@ -373,6 +373,62 @@ class RegimeStoreTests(unittest.TestCase):
         self.assertEqual(len(payload["health"]), 4)
         self.assertTrue(all(item["status"] == "fail" for item in payload["health"]))
 
+    def test_vix1d_open_uses_the_daily_bar_not_a_later_minute(self):
+        late = [_bar(8, 46, open=12, high=12.4, low=12, close=12.2, volume=1)]
+        mark = shadow_regime.measure(
+            [], [], late, None, now=NOW, atr=None, prior_close=None,
+        )
+        self.assertEqual(mark["vix1d"], 12.2)
+        self.assertIsNone(mark["vix1d_open"])
+        self.assertIsNone(mark["vix1d_change"])
+        calls = []
+
+        def fetch(day):
+            calls.append(day)
+            return 11.5
+
+        filled = shadow_regime.apply_vix1d_daily_open(dict(mark), NOW, self.db, fetch=fetch)
+        self.assertEqual(calls, [date(2026, 11, 16)])
+        self.assertAlmostEqual(filled["vix1d_open"], 11.5)
+        self.assertAlmostEqual(filled["vix1d_change"], 12.2 - 11.5)
+
+        def refuse(_day):
+            raise AssertionError("refetch")
+
+        again = shadow_regime.apply_vix1d_daily_open(
+            {"vix1d": 13.0, "vix1d_open": None}, NOW, self.db, fetch=refuse,
+        )
+        self.assertAlmostEqual(again["vix1d_open"], 11.5)
+        self.assertAlmostEqual(again["vix1d_change"], 1.5)
+        other = datetime(2026, 11, 17, 15, 15, tzinfo=timezone.utc)
+        blank = shadow_regime.measure(
+            [], [], late, None, now=other, atr=None, prior_close=None,
+        )
+        missing = shadow_regime.apply_vix1d_daily_open(
+            dict(blank), other, self.db, fetch=lambda _day: None,
+        )
+        self.assertIsNone(missing["vix1d_open"])
+        shadow_regime.finish_day(
+            date(2026, 11, 17),
+            db_path=self.db,
+            fetch=lambda _day: {"open": 100, "high": 101, "low": 99, "close": 100},
+        )
+        empty = _read(
+            self.db,
+            "SELECT vix1d_open FROM day_labels WHERE session_date='2026-11-17'",
+        )[0]
+        self.assertIsNone(empty["vix1d_open"])
+        shadow_regime.finish_day(
+            date(2026, 11, 16),
+            db_path=self.db,
+            fetch=lambda _day: {"open": 100, "high": 101, "low": 99, "close": 100},
+        )
+        labeled = _read(
+            self.db,
+            "SELECT vix1d_open FROM day_labels WHERE session_date='2026-11-16'",
+        )[0]
+        self.assertAlmostEqual(labeled["vix1d_open"], 11.5)
+
     def test_the_default_path_does_not_call_yahoo_from_the_suite(self):
         called = []
 
