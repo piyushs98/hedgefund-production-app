@@ -64,10 +64,14 @@ class Notifier:
         url = (os.environ.get("WEBULL_HEARTBEAT_URL") or "").strip()
         if not url:
             return
-        try:
-            self.opener(url, timeout=3)
-        except Exception as exc:
-            print(f"[webull] heartbeat failed: {scrub(type(exc).__name__ + ': ' + str(exc))}")
+        last = None
+        for _attempt in (1, 2):
+            try:
+                self.opener(url, timeout=10)
+                return
+            except Exception as exc:
+                last = exc
+        print(f"[webull] heartbeat failed: {scrub(type(last).__name__ + ': ' + str(last))}")
 
     def _emit(self, text: str) -> None:
         print(text)

@@ -166,6 +166,14 @@ def _alarm_if_news_on(line: str) -> None:
     broadcaster.send_discord_alert(alarm, critical=True)
 
 
+def _backup_field_ok(text: str) -> bool:
+    if not text or "|" in text or "\n" in text or "/" in text:
+        return False
+    if text == "backup ok (verified)":
+        return True
+    return text.startswith("backup FAILED:") and text.strip() != "backup FAILED:"
+
+
 def _backup_clause(day: date) -> str:
     """One field, after the regime clause and before CLEAN."""
     try:
@@ -173,9 +181,9 @@ def _backup_clause(day: date) -> str:
         text = shadow_tape.backup_clause(day)
     except Exception as exc:
         print(f"[Shadow] backup failed: {type(exc).__name__}")
-        text = "backup FAILED"
-    if text not in ("backup ok", "backup FAILED"):
-        return "backup FAILED"
+        text = "backup FAILED: " + type(exc).__name__
+    if not _backup_field_ok(text):
+        return "backup FAILED: unrecognized"
     return text
 
 

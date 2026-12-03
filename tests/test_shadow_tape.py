@@ -197,7 +197,7 @@ class BackupTests(unittest.TestCase):
         with open(os.path.join(dest, f"bot-{day.isoformat()}.log"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "session log\n")
         text = shadow_tape.backup_clause(day, backup_dir=folder, sources=sources, notify=False)
-        self.assertEqual(text, "backup ok")
+        self.assertEqual(text, "backup ok (verified)")
         self.assertNotIn("|", text)
 
     def test_a_missing_session_log_uses_the_earlier_file_that_holds_the_day(self):
@@ -273,7 +273,7 @@ class BackupTests(unittest.TestCase):
                 mock.patch.object(shadow_tape, "_notify_backup_failure") as note, \
                 mock.patch("os.makedirs") as made:
             text = shadow_tape.backup_clause(date(2026, 11, 26))
-        self.assertEqual(text, "backup FAILED")
+        self.assertEqual(text, "backup FAILED: no backup dir")
         self.assertNotIn("|", text)
         note.assert_called_once()
         made.assert_not_called()
@@ -286,7 +286,7 @@ class BackupTests(unittest.TestCase):
                 mock.patch.object(shadow_tape, "_notify_backup_failure") as note, \
                 mock.patch.object(shadow_tape, "run_backup") as copy:
             text = shadow_tape.backup_clause(date(2026, 11, 26))
-        self.assertEqual(text, "backup FAILED")
+        self.assertEqual(text, "backup FAILED: rehearsal")
         note.assert_not_called()
         copy.assert_not_called()
 
@@ -297,7 +297,9 @@ class BackupTests(unittest.TestCase):
             sources=[("hedge_fund.db", os.path.join(self.tmp.name, "missing.db"))],
             notify=False,
         )
-        self.assertEqual(text, "backup FAILED")
+        self.assertTrue(text.startswith("backup FAILED:"))
+        self.assertNotIn(self.tmp.name, text)
+        self.assertNotIn("|", text)
 
     def test_a_slow_copy_still_returns_the_failed_token(self):
         def _slow(*_args, **_kwargs):
@@ -312,8 +314,30 @@ class BackupTests(unittest.TestCase):
                 sources=[("hedge_fund.db", os.path.join(self.tmp.name, "x.db"))],
                 notify=False,
             )
-        self.assertEqual(text, "backup FAILED")
+        self.assertEqual(text, "backup FAILED: timed out")
         time.sleep(0.4)
+
+    def test_a_count_mismatch_names_the_table_without_a_path(self):
+        left = self._db("live.db", 2)
+        right = self._db("copy.db", 1)
+        with self.assertRaises(RuntimeError) as caught:
+            shadow_tape.compare_db_counts(left, right, "news_room.db")
+        self.assertEqual(str(caught.exception), "news_room.db rows live 2 copy 1")
+        self.assertNotIn("/", str(caught.exception))
+        hedge = self._db("hedge_fund.db", 1)
+        with mock.patch.object(
+            shadow_tape,
+            "compare_db_counts",
+            side_effect=RuntimeError("news_room.db rows live 5 copy 4"),
+        ):
+            text = shadow_tape.backup_clause(
+                date(2026, 11, 26),
+                backup_dir=os.path.join(self.tmp.name, "backups"),
+                sources=[("hedge_fund.db", hedge)],
+                notify=False,
+            )
+        self.assertEqual(text, "backup FAILED: news_room.db rows live 5 copy 4")
+        self.assertNotIn(self.tmp.name, text)
 
     def test_the_failure_note_is_not_critical_and_has_no_path(self):
         with mock.patch.object(shadow_tape, "_under_test", return_value=False), \
@@ -871,5 +895,5 @@ class SessionLineTests(_TapeDb):
         self.assertLess(line.index("|backup "), line.index("|CLEAN "))
         self.assertIn("|CLEAN yes", line)
         backup = [part for part in line.split("|") if part.startswith("backup")]
-        self.assertEqual(backup, ["backup FAILED"])
+        self.assertEqual(backup, ["backup FAILED: not run under test"])
         self.assertNotIn("incomplete=1", line)

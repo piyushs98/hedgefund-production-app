@@ -22,6 +22,7 @@ Yahoo budget for one regular session, before the extra calls:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -1104,6 +1105,53 @@ def _sqlite_backup(src: str, dest: str) -> None:
             target.close()
     finally:
         source.close()
+    compare_db_counts(src, dest, os.path.basename(dest))
+
+
+def _row_counts(path: str) -> dict[str, int]:
+    conn = sqlite3.connect(path, timeout=2.0)
+    try:
+        names = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        counts = {}
+        for name in names:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                continue
+            counts[name] = conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+        return counts
+    finally:
+        conn.close()
+
+
+def compare_db_counts(src: str, dest: str, name: str) -> None:
+    """Raise when the copy's row counts differ from the live database."""
+    try:
+        live = _row_counts(src)
+        copy = _row_counts(dest)
+    except Exception:
+        raise RuntimeError(f"{name} unreadable") from None
+    parts = []
+    for key in sorted(set(live) | set(copy)):
+        if live.get(key) != copy.get(key):
+            parts.append(f"{name} {key} live {live.get(key, 0)} copy {copy.get(key, 0)}")
+    if parts:
+        raise RuntimeError("; ".join(parts))
+
+
+def _public_reason(exc: BaseException) -> str:
+    if isinstance(exc, FuturesTimeoutError):
+        return "timed out"
+    text = str(exc).replace("|", " ")
+    text = re.sub(r"/+\S+", lambda match: os.path.basename(match.group(0)) or "path", text)
+    text = " ".join(text.split())
+    if not text:
+        text = type(exc).__name__
+    return text[:180]
 
 
 def restore_db(src: str, dest: str) -> None:
@@ -1252,14 +1300,14 @@ def _notify_backup_failure(day: date) -> None:
 
 
 def backup_clause(day, *, backup_dir: str | None = None, sources=None, log_path: str | None = None, notify=True) -> str:
-    """SESSION_FINAL field. Exactly one of the two tokens."""
+    """SESSION_FINAL field. Verified counts, or a path-free failure reason."""
     try:
         session = day if isinstance(day, date) else date.fromisoformat(str(day))
     except ValueError:
         session = date.today()
     try:
         if backup_dir is None and sources is None and _under_test():
-            return "backup FAILED"
+            return "backup FAILED: not run under test"
         import config
         news = config.NEWS_DB_PATH
         # Rehearsal copies live under a rehearsal- folder. Do not read .env
@@ -1267,9 +1315,11 @@ def backup_clause(day, *, backup_dir: str | None = None, sources=None, log_path:
         rehearsal = "rehearsal-" in str(news or "")
         folder = backup_dir if backup_dir is not None else _backup_dir_value(news)
         if not folder:
-            if notify and not rehearsal:
+            if rehearsal:
+                return "backup FAILED: rehearsal"
+            if notify:
                 _notify_backup_failure(session)
-            return "backup FAILED"
+            return "backup FAILED: no backup dir"
         pool = ThreadPoolExecutor(max_workers=1)
         try:
             pool.submit(
@@ -1281,12 +1331,13 @@ def backup_clause(day, *, backup_dir: str | None = None, sources=None, log_path:
             ).result(timeout=BACKUP_TIMEOUT_S)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-        return "backup ok"
+        return "backup ok (verified)"
     except Exception as exc:
-        print(f"[Shadow] backup failed: {type(exc).__name__}: {exc}")
+        reason = _public_reason(exc)
+        print(f"[Shadow] backup failed: {reason}")
         if notify:
             _notify_backup_failure(session)
-        return "backup FAILED"
+        return "backup FAILED: " + reason
 
 
 def _fmt(value) -> str:

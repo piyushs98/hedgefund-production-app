@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 
 from webull_exec.broker import scrub
+from webull_exec.status_poll import is_rate_limited
 from webull_exec.clock import at_or_after, entry_block, flat_at, now_ct
 from webull_exec.envfile import set_mode_off
 from webull_exec.mode import orders_allowed
@@ -437,7 +438,9 @@ class Engine:
         client_id = row.get("stop_client_order_id")
         if not client_id:
             return False
-        status = self.broker.order_status(client_id)
+        status = self._poll_status(client_id)
+        if status is None:
+            return False
         state = str(status.get("status") or "").upper()
         qty = float(status.get("filled_qty") or 0)
         if state != "FILLED" and qty < 1:
@@ -544,7 +547,9 @@ class Engine:
                 self._place_stop(row, now)
             return
         client_id = row["entry_client_order_id"]
-        status = self.broker.order_status(client_id)
+        status = self._poll_status(client_id)
+        if status is None:
+            return
         state = _order_state(status)
         if state == "PARTIAL":
             self._on_partial(row, status, now)
@@ -600,47 +605,75 @@ class Engine:
         self._mark_entry_miss(row, now, reason)
         return True
 
-    def _read_status(self, client_order_id: str) -> dict:
+    def _call_status(self, client_order_id: str, *, fresh: bool = False):
+        fn = self.broker.order_status
+        if fresh:
+            try:
+                return fn(client_order_id, fresh=True)
+            except TypeError:
+                return fn(client_order_id)
+        return fn(client_order_id)
+
+    def _poll_status(self, client_order_id: str, *, fresh: bool = False, swallow: bool = False):
+        """None when the read was a 429. That is not a status."""
         try:
-            detail = self.broker.order_status(client_order_id) or {}
-        except Exception:
-            return {}
-        return detail if isinstance(detail, dict) else {}
+            detail = self._call_status(client_order_id, fresh=fresh) or {}
+        except Exception as exc:
+            if is_rate_limited(exc):
+                return None
+            if swallow:
+                return {}
+            raise
+        if not isinstance(detail, dict) or detail.get("rate_limited"):
+            return None
+        return detail
+
+    def _read_status(self, client_order_id: str, *, fresh: bool = False):
+        return self._poll_status(client_order_id, fresh=fresh, swallow=True)
 
     def _cancel_confirmed(self, client_order_id: str | None, *, alarm: str) -> bool:
         """Retry every 5s for up to 60s. Do not call cancel while pending.
 
         Returns True only after the status is CANCELLED. A still-pending
-        order is not marked cancelled. The last failure pages CRITICAL.
+        order is not marked cancelled. A 429 is not a status and is not
+        a cancel. The last failure pages CRITICAL.
         """
         if not client_order_id:
             return True
         started = self._monotonic()
         last_error = ""
+        state = ""
+        detail: dict | None = None
         while True:
             detail = self._read_status(client_order_id)
-            state = _order_state(detail)
-            if state in _CANCELLED:
-                self.store.mark_order(client_order_id, state, cancelled=True, response=detail)
-                return True
-            try:
-                filled_qty = float(detail.get("filled_qty") or 0)
-            except (TypeError, ValueError):
-                filled_qty = 0.0
-            if state == "FILLED" or filled_qty >= 1:
-                return False
-            if state not in _PENDING:
-                try:
-                    result = self.broker.cancel(client_order_id)
-                except Exception as exc:
-                    result = {"ok": False, "error": scrub(str(exc))}
-                if isinstance(result, dict) and result.get("error"):
-                    last_error = scrub(str(result.get("error")))
-                detail = self._read_status(client_order_id)
+            if detail is None:
+                state = "rate_limited"
+            else:
                 state = _order_state(detail)
                 if state in _CANCELLED:
                     self.store.mark_order(client_order_id, state, cancelled=True, response=detail)
                     return True
+                try:
+                    filled_qty = float(detail.get("filled_qty") or 0)
+                except (TypeError, ValueError):
+                    filled_qty = 0.0
+                if state == "FILLED" or filled_qty >= 1:
+                    return False
+                if state not in _PENDING:
+                    try:
+                        result = self.broker.cancel(client_order_id)
+                    except Exception as exc:
+                        result = {"ok": False, "error": scrub(str(exc))}
+                    if isinstance(result, dict) and result.get("error"):
+                        last_error = scrub(str(result.get("error")))
+                    detail = self._read_status(client_order_id, fresh=True)
+                    if detail is None:
+                        state = "rate_limited"
+                    else:
+                        state = _order_state(detail)
+                        if state in _CANCELLED:
+                            self.store.mark_order(client_order_id, state, cancelled=True, response=detail)
+                            return True
             if self._monotonic() - started >= CANCEL_BUDGET_S:
                 shown = state or "UNKNOWN"
                 extra = f" {last_error}" if last_error else ""
@@ -648,7 +681,7 @@ class Engine:
                     alarm,
                     f"cancel not confirmed {client_order_id} status {shown}{extra}",
                 )
-                if state:
+                if state and state != "rate_limited" and isinstance(detail, dict):
                     self.store.mark_order(client_order_id, state, cancelled=False, response=detail)
                 return False
             self._sleep(CANCEL_RETRY_S)
@@ -675,7 +708,9 @@ class Engine:
         self._note_miss(row, "partial")
 
     def _filled(self, row: dict) -> tuple[bool, float | None]:
-        status = self.broker.order_status(row["entry_client_order_id"])
+        status = self._poll_status(row["entry_client_order_id"])
+        if status is None:
+            return False, None
         state = str(status.get("status") or "").upper()
         filled_qty = float(status.get("filled_qty") or 0)
         if state == "FILLED" or filled_qty >= 1:
@@ -740,7 +775,9 @@ class Engine:
             return
         status = {}
         if row.get("stop_client_order_id"):
-            status = self.broker.order_status(row["stop_client_order_id"])
+            status = self._poll_status(row["stop_client_order_id"])
+            if status is None:
+                return
         if str(status.get("status") or "").upper() in ("WORKING", "ACK", "PENDING", "SUBMITTED"):
             row["state"] = "protected"
             self.store.upsert_intent(row)
@@ -798,10 +835,14 @@ class Engine:
         except (TypeError, ValueError):
             return 0.0
 
-    def _resting(self, client_order_id: str | None) -> bool:
+    def _resting(self, client_order_id: str | None) -> bool | None:
+        """True, False, or None when the status read was a 429."""
         if not client_order_id:
             return False
-        return _order_state(self._read_status(client_order_id)) in _RESTING
+        detail = self._read_status(client_order_id)
+        if detail is None:
+            return None
+        return _order_state(detail) in _RESTING
 
     def _replace_stop(self, client_order_id: str, limit: float, qty: int) -> bool:
         """Turn a resting stop-limit into a marketable LIMIT sell. False if unsupported."""
@@ -833,7 +874,13 @@ class Engine:
             return
         limit = float(bid)
         stop_id = row.get("stop_client_order_id")
-        if self._resting(stop_id):
+        resting = self._resting(stop_id)
+        if resting is None:
+            row["state"] = "exiting"
+            row["exit_started_at"] = row.get("exit_started_at") or _utc(now)
+            self.store.upsert_intent(row)
+            return
+        if resting:
             pos = self._position_for(row)
             try:
                 qty = int(float(pos.get("qty") or 1)) if pos else 1
@@ -896,7 +943,9 @@ class Engine:
         if not row.get("exit_client_order_id"):
             self._start_exit(row, now, row.get("miss_reason") or "paper_close")
             return
-        status = self.broker.order_status(row["exit_client_order_id"]) if row.get("exit_client_order_id") else {"status": "UNKNOWN", "filled_qty": 0}
+        status = self._poll_status(row["exit_client_order_id"]) if row.get("exit_client_order_id") else {"status": "UNKNOWN", "filled_qty": 0}
+        if status is None:
+            return
         state = str(status.get("status") or "").upper()
         if state == "FILLED" or float(status.get("filled_qty") or 0) >= 1:
             self._record_flat(row, status.get("avg_price"), now, row.get("miss_reason"))

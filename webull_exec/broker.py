@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
+
+from webull_exec.status_poll import StatusPoll, is_rate_limited_text
 
 SANDBOX_HOST = "api.sandbox.webull.com"
 LIVE_HOST = "api.webull.com"
@@ -58,6 +61,20 @@ def _status(response) -> int | None:
         return int(code) if code is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _exception_status(exc, message: str) -> int | None:
+    """HTTP code from an SDK error. 429 wins over a digit inside an order id."""
+    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    if status == 429 or is_rate_limited_text(message):
+        return 429
+    if status is None and "403" in message:
+        return 403
+    return status
 
 
 def _as_list(payload: Any) -> list:
@@ -183,6 +200,7 @@ class SdkBroker:
         self._trade = None
         self._data = None
         self.account_id = ""
+        self._status_poll = StatusPoll(time.sleep, time.monotonic)
 
     def connect(self) -> None:
         self.connect_market_data()
@@ -208,11 +226,8 @@ class SdkBroker:
         try:
             response = fn()
         except Exception as exc:
-            status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
             message = scrub(str(exc))
-            if status is None and "403" in message:
-                status = 403
-            raise BrokerError(message, status) from None
+            raise BrokerError(message, _exception_status(exc, message)) from None
         code = _status(response)
         if code is not None and code >= 400:
             raise BrokerError(scrub(getattr(response, "text", "") or f"HTTP {code}"), code)
@@ -274,7 +289,19 @@ class SdkBroker:
                     out.append(parsed)
         return out
 
-    def order_status(self, client_order_id: str) -> dict:
+    def order_status(self, client_order_id: str, fresh: bool = False) -> dict:
+        """One status HTTP per order per 10s. A 429 is retried once after 15s.
+
+        fresh waits out the remainder of the 10s gap, then reads again.
+        The returned dict is always a real status. A 429 raises RateLimited.
+        """
+        return self._status_poll.read(
+            client_order_id,
+            lambda: self._order_status_once(client_order_id),
+            fresh=fresh,
+        )
+
+    def _order_status_once(self, client_order_id: str) -> dict:
         response = self._call(
             lambda: self._trade.order_v3.get_order_detail(self.account_id, client_order_id)
         )

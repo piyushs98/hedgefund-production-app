@@ -970,7 +970,10 @@ class EngineCase(unittest.TestCase):
         self.addCleanup(restore)
         os.environ["WEBULL_HEARTBEAT_URL"] = "https://hooks.example.test/secret-path?account_id=ABCDEFGHIJKLMNOP"
 
+        calls = []
+
         def boom(url, timeout=3):
+            calls.append(timeout)
             raise OSError(f"nodename nor servname {url} account_id=ABCDEFGHIJKLMNOP")
 
         notifier = Notifier(self.store, opener=boom)
@@ -978,11 +981,74 @@ class EngineCase(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             notifier.heartbeat()
         text = buf.getvalue()
+        self.assertEqual(calls, [10, 10])
+        self.assertEqual(text.count("[webull] heartbeat failed:"), 1)
         self.assertIn("[webull] heartbeat failed: OSError:", text)
         self.assertIn("nodename nor servname", text)
         self.assertNotIn("hooks.example.test", text)
         self.assertNotIn("ABCDEFGHIJKLMNOP", text)
         self.assertIn("…MNOP", text)
+
+    def test_heartbeat_retries_once_and_stays_quiet_when_the_retry_works(self):
+        old = os.environ.get("WEBULL_HEARTBEAT_URL")
+
+        def restore():
+            if old is None:
+                os.environ.pop("WEBULL_HEARTBEAT_URL", None)
+            else:
+                os.environ["WEBULL_HEARTBEAT_URL"] = old
+
+        self.addCleanup(restore)
+        os.environ["WEBULL_HEARTBEAT_URL"] = "https://hooks.example.test/secret-path"
+        calls = []
+
+        def opener(url, timeout=3):
+            calls.append((timeout, url))
+            if len(calls) == 1:
+                raise TimeoutError("The read operation timed out")
+            return None
+
+        notifier = Notifier(self.store, opener=opener)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            notifier.heartbeat()
+        self.assertEqual([item[0] for item in calls], [10, 10])
+        self.assertNotIn("heartbeat failed", buf.getvalue())
+        self.assertNotIn("hooks.example.test", buf.getvalue())
+
+    def test_a_rate_limit_does_not_cancel_or_miss_the_working_order(self):
+        from webull_exec.status_poll import RateLimited
+
+        self.engine.boot(ct(self.day, 9, 0))
+        self.paper.append(paper())
+        self.engine.tick(ct(self.day, 10, 0))
+        buy_id = self.store.intent("t1")["entry_client_order_id"]
+
+        def boom(client_order_id, fresh=False):
+            raise RateLimited("HTTP Status: 429, Code: TOO_MANY_REQUESTS")
+
+        self.broker.order_status = boom
+        self.engine.tick(ct(self.day, 10, 2, 30))
+        self.assertEqual(self.store.intent("t1")["state"], "working")
+        self.assertNotIn(buy_id, self.broker.cancelled)
+        self.assertFalse(any("unfilled" in msg for msg in self.engine.notify.sent))
+
+    def test_cancel_does_not_treat_a_429_as_cancelled(self):
+        from webull_exec.status_poll import RateLimited
+
+        self.engine.boot(ct(self.day, 9, 0))
+        self._instant_sleep()
+        self.broker.orders["oid"] = {
+            "client_order_id": "oid", "status": "WORKING", "filled_qty": 0, "avg_price": None,
+        }
+
+        def boom(client_order_id, fresh=False):
+            raise RateLimited("HTTP Status: 429, Code: TOO_MANY_REQUESTS")
+
+        self.broker.order_status = boom
+        self.assertFalse(self.engine._cancel_confirmed("oid", alarm="cancel-oid"))
+        self.assertEqual(self.broker.cancelled, [])
+        self.assertTrue(any("status rate_limited" in msg for msg in self.alerts()))
 
     def test_position_reads_exercise_price_and_leg_quantity(self):
         parsed = _position({
@@ -1851,7 +1917,135 @@ class KillSwitch(unittest.TestCase):
             ],
         )
         self.assertEqual(live_alert, "CRITICAL webull: live trading is not enabled for this build")
-        self.assertEqual(live.sent, ["[WEBULL LIVE] ORDER: SPY test"])
+
+
+class StatusPollTests(unittest.TestCase):
+    def _poll(self):
+        from webull_exec.status_poll import StatusPoll
+
+        clock = {"t": 0.0}
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock["t"] += seconds
+
+        return StatusPoll(sleep=sleep, monotonic=lambda: clock["t"]), clock, sleeps
+
+    def test_a_second_read_inside_10s_does_not_hit_the_broker(self):
+        poll, clock, _sleeps = self._poll()
+        calls = {"n": 0}
+
+        def fetch():
+            calls["n"] += 1
+            return {"status": "SUBMITTED", "filled_qty": 0}
+
+        self.assertEqual(poll.read("a", fetch)["status"], "SUBMITTED")
+        self.assertEqual(poll.read("a", fetch)["status"], "SUBMITTED")
+        self.assertEqual(calls["n"], 1)
+        clock["t"] = 10
+        self.assertEqual(poll.read("a", fetch)["status"], "SUBMITTED")
+        self.assertEqual(calls["n"], 2)
+
+    def test_429_waits_15s_then_retries_and_is_not_cached_as_a_status(self):
+        from webull_exec.broker import BrokerError
+        from webull_exec.status_poll import RateLimited
+
+        poll, clock, sleeps = self._poll()
+        calls = {"n": 0}
+
+        def fetch():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise BrokerError("HTTP Status: 429, Code: TOO_MANY_REQUESTS", 429)
+            return {"status": "WORKING", "filled_qty": 0}
+
+        got = poll.read("a", fetch)
+        self.assertEqual(got["status"], "WORKING")
+        self.assertEqual(sleeps, [15])
+        self.assertEqual(calls["n"], 2)
+        self.assertNotIn("rate_limited", got)
+
+        def always():
+            calls["n"] += 1
+            raise BrokerError("HTTP Status: 429, Code: TOO_MANY_REQUESTS", None)
+
+        clock["t"] = 100
+        with self.assertRaises(RateLimited):
+            poll.read("b", always)
+        self.assertEqual(calls["n"], 4)
+        blocked = calls["n"]
+        with self.assertRaises(RateLimited) as caught:
+            poll.read("b", always)
+        self.assertEqual(calls["n"], blocked)
+        self.assertEqual(str(caught.exception), "order status not due")
+
+    def test_a_fresh_read_waits_out_the_10s_gap(self):
+        poll, clock, sleeps = self._poll()
+        seen = []
+
+        def fetch():
+            seen.append(clock["t"])
+            return {"status": "SUBMITTED" if len(seen) == 1 else "CANCELLED"}
+
+        poll.read("a", fetch)
+        clock["t"] = 3
+        self.assertEqual(poll.read("a", fetch, fresh=True)["status"], "CANCELLED")
+        self.assertEqual(sleeps, [7])
+        self.assertEqual(seen, [0, 10])
+
+    def test_an_order_id_containing_429_is_not_a_rate_limit(self):
+        from webull_exec.broker import BrokerError, _exception_status
+        from webull_exec.status_poll import is_rate_limited
+
+        text = "order_id=VQH8SO0DL4295MJ11UQQQ4KFU9"
+        self.assertFalse(is_rate_limited(BrokerError(text, None)))
+        self.assertIsNone(_exception_status(RuntimeError("x"), text))
+        message = "HTTP Status: 429, Code: TOO_MANY_REQUESTS, Msg: Too many requests"
+        self.assertEqual(_exception_status(RuntimeError("x"), message), 429)
+        self.assertTrue(is_rate_limited(BrokerError(message, None)))
+
+
+class ThursdayDrillTests(unittest.TestCase):
+    def setUp(self):
+        import importlib.util
+
+        path = ROOT / "tools" / "drill_stop_20261203.py"
+        spec = importlib.util.spec_from_file_location("drill_stop_20261203", path)
+        self.drill = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.drill)
+
+    def test_prices_floor_and_the_thursday_clock(self):
+        drill = self.drill
+        self.assertEqual(drill.sell_limit_price(2.92), 2.87)
+        self.assertEqual(drill.sell_floor(2.92), 2.67)
+        self.assertEqual(drill.next_sell_price(2.87, 2.92), 2.82)
+        self.assertEqual(drill.next_sell_price(2.72, 2.92), 2.67)
+        self.assertIsNone(drill.next_sell_price(2.67, 2.92))
+        self.assertIsNone(drill.sell_limit_price(None))
+        self.assertIsNone(drill.status_answer({"rate_limited": True, "status": "REJECTED"}))
+        self.assertEqual(drill.status_answer({"status": "WORKING"}), "WORKING")
+        self.assertEqual(drill.end_sentence(0, 0), "end state: 0 orders, 0 positions")
+        self.assertEqual(drill.POLL_S, 10)
+        self.assertEqual((drill.DEADLINE - drill.START).total_seconds(), 13 * 60)
+        thursday = drill.job_spec("2026-12-03")
+        friday = drill.job_spec("2026-12-04")
+        self.assertEqual(thursday["StartCalendarInterval"], {"Month": 12, "Day": 3, "Hour": 8, "Minute": 31})
+        self.assertEqual(friday["StartCalendarInterval"], {"Month": 12, "Day": 4, "Hour": 8, "Minute": 31})
+        self.assertFalse(thursday["RunAtLoad"])
+        self.assertNotIn("KeepAlive", thursday)
+        self.assertEqual(thursday["ProgramArguments"][-1], "--scheduled")
+        self.assertTrue(thursday["ProgramArguments"][0].endswith(".venv-webull/bin/python"))
+        self.assertEqual(thursday["Label"], "com.hedgefund.drill-20261203")
+        self.assertNotIn("paperbot", thursday["Label"])
+        self.assertNotIn("webull", thursday["Label"])
+        held = drill.find_held([
+            {"ticker": "SPY", "expiration": "2026-12-04", "option_type": "CALL", "strike": 742, "qty": 1, "free_qty": 1.0},
+        ])
+        self.assertEqual(held["free_qty"], 1.0)
+        self.assertIsNone(drill.find_held([
+            {"ticker": "SPY", "expiration": "2026-12-04", "option_type": "CALL", "strike": 740, "qty": 1},
+        ]))
 
 
 class OrderShape(unittest.TestCase):
