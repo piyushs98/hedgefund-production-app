@@ -63,6 +63,10 @@ is the durable store. Reconstruct from TRADE and SESSION lines.
 | 2026-12-02 | Freeze exception 29, directed by the operator, before the Dec 3 session. Shadow tickers only. AMD, XLF, TLT, and SPCX are scored on each full scan by calling the live scorer. A name the live gate would admit is a hypothetical in its own table: the live strike selector, the ask, the selector stop and target, the live exit check, and the 14:45 CT flatten. The paper universe stays the ten names. The executor does not see these names. Earnings dates for AMD and SPCX, when a date is returned, black out only the hypothetical. Premium above $7.50 is flagged and is not a block. The shadow Yahoo cap stays 200 calls a day. A quiet day is 110 calls. The 14 calls left beside a full book fetch AMD and XLF on every other scan. SPCX is dropped first, then TLT. A live Yahoo 429 pauses these calls with the rest of shadow Yahoo. Stamp stays `v91c6693`. No stamped file. Scoring, sizing, stops, exits, the gate, the universe, and cadence are unchanged. |
 | 2026-12-02 | Freeze exception 30, directed by the operator, before the Dec 3 session. Monitoring only. Every real HTTP send through the shared Yahoo session is counted by Chicago minute, role (`live`, `shadow`, or shadow `tickers`), endpoint (`chain`, `expiry`, `chart`, `quote`, `spark`, `news`, or `other`), and HTTP status. A synthetic crumb 429 and the shadow-pause response are not sends. `SESSION_FINAL` gains `yahoo live N / shadow N / tickers N / errors N`. The evening reconciliation prints the hourly table. The running paper process is left up, so this counter starts on the next paper restart. Stamp stays `v91c6693`. No stamped file. Scoring, sizing, stops, exits, the gate, the universe, and cadence are unchanged. |
 
+## Restarts
+
+Recorded 2026-12-02. Restarts are forbidden only between 08:15 and 15:00 CT on trading days. Any other time (including evenings and nights) is allowed.
+
 ## Pre-registered decisions for session 30
 
 Recorded 2026-11-01, before any November session is reviewed.
@@ -179,6 +183,8 @@ What this pin does:
   current gunicorn before the first bootstrap. launchd cannot read
   `~/Desktop` until Full Disk Access is granted. caffeinate does not
   cover lid-close sleep. The AC `pmset` commands are an operator step.
+  Restarts are forbidden only between 08:15 and 15:00 CT on trading days.
+  Any other time (including evenings and nights) is allowed.
 
 ## Pre-registered for the Nov 16-25 test (8 sessions)
 
