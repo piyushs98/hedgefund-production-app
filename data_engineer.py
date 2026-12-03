@@ -174,7 +174,7 @@ def fetch_options_data(ticker_symbol):
         return raw
 
 
-def _fetch_options_data(ticker_symbol):
+def _fetch_options_data(ticker_symbol, *, note_session: bool = True):
     """
     Fetch option chains for strike selection.
 
@@ -259,7 +259,8 @@ def _fetch_options_data(ticker_symbol):
         if nearest_date not in options_dict["expiries_loaded"]:
             options_dict["expiries_loaded"].append(nearest_date)
 
-    _note_chain_ok()
+    if note_session:
+        _note_chain_ok()
     return json.dumps(options_dict, indent=2)
 
 

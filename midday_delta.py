@@ -1043,6 +1043,11 @@ def _shadow_exit_pass(scored=None, closed=None, open_before=None) -> None:
         )
     except Exception as exc:
         print(f"[Shadow] post-exit failed: {type(exc).__name__}")
+    try:
+        import shadow_universe
+        shadow_universe.on_exit_pass(datetime.now(timezone.utc))
+    except Exception as exc:
+        print(f"[ShadowTicker] exit pass failed: {type(exc).__name__}")
 
 
 def run_thirty_min_scan(
@@ -1657,6 +1662,16 @@ def run_thirty_min_scan(
         reliability.note_completed_scan(_as_chicago(), chains_fetched, len(universe))
     except Exception as mark_err:
         print(f"[session] scan mark failed: {mark_err}")
+    try:
+        import shadow_universe
+        shadow_universe.on_full_scan(
+            datetime.now(timezone.utc),
+            scored=scored,
+            decisions=gate_decisions,
+            futures_pct=futures_pct,
+        )
+    except Exception as exc:
+        print(f"[ShadowTicker] scan failed: {type(exc).__name__}")
     _shadow_full_scan(
         scored,
         gate_decisions,

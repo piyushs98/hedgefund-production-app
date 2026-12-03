@@ -18,8 +18,14 @@ Yahoo budget for one regular session:
   fills, at most 10 calls, and reuses that cache for the exit.
   Thirty closes are 120 calls. 56 + 10 + 120 = 186, under the 200 cap.
   The cap stops the next calls after that.
-  A live Yahoo 429 or crumb error pauses every shadow Yahoo call for
-  the rest of the Chicago day. Live calls are not paused.
+  AMD, XLF, TLT, and SPCX are one more call each on a full scan, plus
+  one earnings lookup each for AMD and SPCX. A quiet day is
+  56 + 2 + 13 x 4 = 110. The 14 calls left under a full book fetch
+  AMD and XLF on every other scan (SPCX dropped first, then TLT).
+  186 + 14 = 200. An open hypothetical is one more call on an exit
+  pass, and the cap stops it. A live Yahoo 429 or crumb error pauses
+  every shadow Yahoo call for the rest of the Chicago day. Live calls
+  are not paused.
 """
 
 from __future__ import annotations
@@ -2268,13 +2274,23 @@ def _parse_any(text):
 def weekly_lines(db_path=None, now=None) -> list:
     """C, D, and E for the Chicago week. Read only. Marked SHADOW."""
     try:
-        return _weekly(db_path, now)
+        lines = _weekly(db_path, now)
     except Exception as exc:
         print(f"[Shadow] tape week failed: {type(exc).__name__}")
-        return [
+        lines = [
             "SHADOW POST-EXIT  (logged only; not a live rule)",
             f"  SHADOW tape: unavailable ({type(exc).__name__})",
         ]
+    try:
+        import shadow_universe
+        lines.extend(shadow_universe.weekly_lines(db_path, now))
+    except Exception as exc:
+        print(f"[ShadowTicker] week failed: {type(exc).__name__}")
+        lines.extend([
+            "SHADOW TICKERS  (logged only; not a live rule)",
+            f"  SHADOW tickers: unavailable ({type(exc).__name__})",
+        ])
+    return lines
 
 
 def _weekly(db_path, now) -> list:
