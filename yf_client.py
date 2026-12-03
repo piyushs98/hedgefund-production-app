@@ -189,6 +189,9 @@ def _note_crumb_response(url, response) -> None:
 _yahoo_role: contextvars.ContextVar[str] = contextvars.ContextVar(
     "yahoo_role", default="live"
 )
+_yahoo_bucket: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "yahoo_bucket", default="live"
+)
 _shadow_pause_lock = threading.Lock()
 _shadow_paused_day: str | None = None
 _shadow_pause_reason = ""
@@ -202,11 +205,25 @@ def _chicago_day() -> str:
 @contextmanager
 def shadow_scope():
     """Mark Yahoo calls on this thread as shadow. The default role stays live."""
-    token = _yahoo_role.set("shadow")
+    role = _yahoo_role.set("shadow")
+    bucket = _yahoo_bucket.set("shadow")
     try:
         yield
     finally:
-        _yahoo_role.reset(token)
+        _yahoo_bucket.reset(bucket)
+        _yahoo_role.reset(role)
+
+
+@contextmanager
+def ticker_scope():
+    """Shadow-ticker Yahoo calls. Pause rules stay on the shadow role."""
+    role = _yahoo_role.set("shadow")
+    bucket = _yahoo_bucket.set("tickers")
+    try:
+        yield
+    finally:
+        _yahoo_bucket.reset(bucket)
+        _yahoo_role.reset(role)
 
 
 def shadow_yahoo_paused() -> bool:
@@ -286,10 +303,45 @@ def _request_with_crumb_backoff(method, url, *args, **kwargs):
         )
         return _synthetic_crumb_429(url_text)
     _pace_before_send()
-    response = _original_session_request(method, url, *args, **kwargs)
+    try:
+        response = _original_session_request(method, url, *args, **kwargs)
+    except Exception:
+        _count_send(url_text, kwargs, None, raised=True)
+        raise
+    _count_send(url_text, kwargs, getattr(response, "status_code", None), raised=False)
     _latch_live_block(url_text, response)
     _note_crumb_response(url_text, response)
     return response
+
+
+def _count_send(url, kwargs, status, *, raised: bool) -> None:
+    """Monitoring only. A failure here does not change the send."""
+    try:
+        import yahoo_counter
+        yahoo_counter.note_send(
+            url,
+            kwargs,
+            status,
+            role=_send_role(url, kwargs),
+            raised=raised,
+        )
+    except Exception:
+        return
+
+
+def _send_role(url, kwargs) -> str:
+    bucket = _yahoo_bucket.get()
+    if bucket == "tickers":
+        return "tickers"
+    if _yahoo_role.get() == "shadow" or bucket == "shadow":
+        try:
+            import yahoo_counter
+            if yahoo_counter.mentions_shadow_ticker(url, kwargs):
+                return "tickers"
+        except Exception:
+            pass
+        return "shadow"
+    return "live"
 
 
 SESSION.request = _request_with_crumb_backoff

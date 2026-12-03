@@ -134,6 +134,7 @@ def _write(now, day: date) -> None:
     final += "|" + _regime_clause(day, now)
     final += "|" + _backup_clause(day)
     final += "|" + reliability.clean_field(day)
+    final += "|" + _yahoo_clause(day)
     # Tags first. A stored complete row would skip a later retry, so a
     # tag failure must happen before that row exists.
     shadow_context.record_close_tags(day)
@@ -144,6 +145,31 @@ def _write(now, day: date) -> None:
     _post(final, incomplete)
     _alarm_if_news_on(line)
     _print_quote_delay(day)
+    _print_yahoo(day)
+
+
+def _yahoo_clause(day: date) -> str:
+    """One SESSION_FINAL field. Monitoring only."""
+    fallback = "yahoo live 0 / shadow 0 / tickers 0 / errors 0"
+    try:
+        import yahoo_counter
+        text = yahoo_counter.session_clause(day)
+    except Exception as exc:
+        print(f"[Yahoo] request counter failed: {type(exc).__name__}")
+        text = fallback
+    if "|" in str(text) or not str(text).startswith("yahoo live "):
+        return fallback
+    return text
+
+
+def _print_yahoo(day: date) -> None:
+    """Evening hourly table. It is not part of SESSION_FINAL."""
+    try:
+        import yahoo_counter
+        for line in yahoo_counter.hourly_lines(day, persist=True):
+            print("[yahoo] " + line)
+    except Exception as exc:
+        print(f"[yahoo] request table failed: {type(exc).__name__}")
 
 
 def _print_quote_delay(day: date) -> None:

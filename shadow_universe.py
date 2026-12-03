@@ -325,7 +325,7 @@ def _fetch_earnings(ticker: str):
     import yf_client
     from earnings_blackout import parse_print_date
     from earnings_calendar_scraper import _dates_from_calendar
-    with yf_client.shadow_scope():
+    with yf_client.ticker_scope():
         stock = yf_client.ticker(ticker)
         status, dates = _dates_from_calendar(stock.calendar)
     if status != "ok" or not dates:
@@ -346,7 +346,7 @@ def _default_fetch(ticker: str):
     import json as _json
     import yf_client
     from data_engineer import _fetch_options_data
-    with yf_client.shadow_scope():
+    with yf_client.ticker_scope():
         raw = _fetch_options_data(ticker, note_session=False)
         options = _json.loads(raw) if isinstance(raw, str) else raw
         import ticker_desk
@@ -726,7 +726,7 @@ def _fetch_mark(row):
     import yf_client
     from data_engineer import _fetch_contract_quote
     import position_exits
-    with yf_client.shadow_scope():
+    with yf_client.ticker_scope():
         raw = _fetch_contract_quote(
             row["ticker"], row["expiration"], row["strike"], row["direction"] or "CALL",
         )

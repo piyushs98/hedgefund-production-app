@@ -569,7 +569,11 @@ def _fetch_irx():
 def _fetch_bars(ticker: str):
     import yf_client
     import shadow_regime
-    with yf_client.shadow_scope():
+    import yahoo_counter
+    scope = yf_client.shadow_scope
+    if str(ticker).upper() in yahoo_counter.SHADOW_TICKERS:
+        scope = yf_client.ticker_scope
+    with scope():
         frame = yf_client.ticker(ticker).history(
             period="1d",
             interval="1m",

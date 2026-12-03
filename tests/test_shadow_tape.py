@@ -1159,8 +1159,11 @@ class YahooPauseTests(unittest.TestCase):
         import yf_client
         yf_client.reset_shadow_pause_for_tests()
         yf_client.reset_crumb_backoff_for_tests()
+        import yahoo_counter
+        yahoo_counter.reset_for_tests()
         self.addCleanup(yf_client.reset_shadow_pause_for_tests)
         self.addCleanup(yf_client.reset_crumb_backoff_for_tests)
+        self.addCleanup(yahoo_counter.reset_for_tests)
         yf_client.note_crumb_429()
         self.assertTrue(yf_client.shadow_yahoo_paused())
         yf_client.note_crumb_ok()

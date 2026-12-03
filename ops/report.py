@@ -208,6 +208,14 @@ def render_report(paths=None) -> str:
         add("SHADOW QUOTE DELAY  (logged only; not a live rule)")
         add(f"  SHADOW quote delay: unavailable ({type(delay_err).__name__})")
     add("")
+    try:
+        import yahoo_counter
+        for line in yahoo_counter.hourly_lines(db_path=paths.news_db, persist=False):
+            add(line)
+    except Exception as yahoo_err:
+        add("YAHOO REQUESTS  (monitoring only; not a live rule)")
+        add(f"  unavailable ({type(yahoo_err).__name__})")
+    add("")
 
     add("CARRIED VS SAME-DAY  (fill P&L and mean R)")
     add("  Same-day means the Chicago entry date is the Chicago close date.")

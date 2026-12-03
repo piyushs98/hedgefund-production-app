@@ -15,6 +15,7 @@ import shadow_context
 import shadow_news
 import shadow_reconcile
 import virtual_broker as vb
+import yahoo_counter
 
 
 def _iso(hour: int, minute: int) -> str:
@@ -34,6 +35,7 @@ class SessionFinalTests(unittest.TestCase):
             patch.start()
         vb.reset_book_for_tests()
         fa.reset_session_for_tests()
+        yahoo_counter.reset_for_tests()
         vb.ensure_ledger()
         shadow_news.ensure_schema(self.db)
         self.sent = []
@@ -53,6 +55,7 @@ class SessionFinalTests(unittest.TestCase):
             patch.stop()
         vb.reset_book_for_tests()
         fa.reset_session_for_tests()
+        yahoo_counter.reset_for_tests()
         self.tmp.cleanup()
 
     def _seed_trade(self) -> None:
@@ -133,7 +136,12 @@ class SessionFinalTests(unittest.TestCase):
         session = next(row for row in rows if row["kind"] == "session")
         final = next(row for row in rows if row["kind"] == "final")
         self.assertEqual(session["line"], original)
+        self.assertNotIn("yahoo live", session["line"])
         self.assertTrue(final["line"].startswith("SESSION_FINAL|"))
+        self.assertEqual(
+            final["line"].rsplit("|", 1)[-1],
+            "yahoo live 0 / shadow 0 / tickers 0 / errors 0",
+        )
         self.assertIn("closes 1", final["line"])
         self.assertIn("entries 1", final["line"])
         self.assertIn("open_value 0", final["line"])

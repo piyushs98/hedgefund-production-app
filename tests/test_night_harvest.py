@@ -141,6 +141,8 @@ class TestCrumbBackoff(unittest.TestCase):
     def tearDown(self):
         yf_client.reset_crumb_backoff_for_tests()
         yf_client.reset_request_pace_for_tests()
+        import yahoo_counter
+        yahoo_counter.reset_for_tests()
 
     def test_429_backs_off_exponentially(self):
         first = yf_client.note_crumb_429()
